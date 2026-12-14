@@ -1,4 +1,14 @@
-# EasySSH 2.4.6 · Rust · Windows x64
+# EasySSH 2.5.0 · Rust · Windows x64
+
+## 安装
+
+在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-2.5.0-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口。
+
+- **Windows Terminal** 默认添加 EasySSH 配置文件。重启终端后从下拉菜单打开，也可运行 `wt -p EasySSH`。
+- **Listary** 检测到 Listary、默认用户配置和 wt.exe 后默认添加「EasySSH 上传」。首次使用请先启动一次 Listary，从托盘退出后点「重新检测」。安装完成后重新打开 Listary。修改前会在 Preferences.json 旁保留备份，同一动作只注册一次。
+- **Bitwarden CLI** 显示 PATH 中的 bw.exe 位置。未找到时仍可安装。安装器不会代装第三方工具或读取保险库。
+
+再次运行安装包可更新原目录和集成选项。要更换安装位置，请先从 Windows「设置 → 应用」卸载 EasySSH。卸载会移除安装器注册且仍指向此目录的入口，保留连接、保险库和备份。已有手动注册的同名 EasySSH 入口在勾选对应集成后会指向新位置，卸载时不会自动恢复旧入口。
 
 ## SSH 输入预览
 
@@ -90,6 +100,8 @@ SSH / SFTP 选择 Bitwarden 后，按 `F2` 搜索，留空显示所有可用类�
 目录按层复制。覆盖确认适用于整批同名文件；不跟随链接，不支持 Windows 不兼容名称。文件先写临时文件再改名，服务器不允许替换时会提示失败。取消会在下一次读写之间生效，不撤销已完成的文件；断网时可能残留 `.easyssh-*.part`。仅支持普通 FTP，不支持 FTPS。
 
 ## 构建
+
+生成安装包并运行隔离测试请在项目根目录执行 `pwsh -NoProfile -File installer/build.ps1`。脚本使用系统 .NET Framework 64 位 C# 编译器，输出到 `target\installer`。
 
 Windows x64，安装 Rust 和对应的 C 编译工具链。在项目目录运行 `cargo build --locked --release`，生成 `target\release\easyssh.exe`。退出旧实例后将构建产物复制为项目根目录的 `EasySSH.exe`，即可沿用 WT 入口。
 
