@@ -1,0 +1,12 @@
+{
+  "Index": -1,
+  "Info": null,
+  "Item": {
+    "$customType": "CustomCommand",
+    "Id": "57142a43-66ea-4a74-92ca-8fba4c357cb2",
+    "Enabled": true,
+    "Title": "EasySSH 上传",
+    "Path": "wt.exe",
+    "Parameter": "new-tab -- \"D:\\Projects\\EasySSH\\EasySSH.exe\" action-upload \"{action_path}\""
+  }
+}

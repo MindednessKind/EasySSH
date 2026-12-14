@@ -1,0 +1,30 @@
+[package]
+name = "easyssh"
+version = "2.4.6"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+crossterm = "0.28"
+glob = "0.3"
+ratatui = "0.29"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+russh = {version="0.54",default-features=false,features=["ring","rsa"]}
+russh-sftp = "2"
+tokio = {version="1",features=["full"]}
+rpassword = "7"
+windows-sys = { version="0.61",features=["Win32_System_Console","Win32_System_Registry","Win32_Security_Cryptography"] }
+zeroize = "1"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+vt100 = "0.15"
+
+[profile.release]
+strip = true
+opt-level = 2

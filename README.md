@@ -1,0 +1,96 @@
+# EasySSH 2.4.6 · Rust · Windows x64
+
+## SSH 输入预览
+
+在以 $、#、% 或 ❯ 结尾的常见命令提示符下，收到本行首个匹配的回显后，连续输入的可打印 ASCII 字符和退格会在本地先显示。按键仍发往服务器，预览不写入终端历史。远端输出不匹配或等待回显超过 1.2 秒时，立即恢复服务器画面。
+
+粘贴、中文输入、补全、跨行编辑、备用屏幕和 Telnet 沿用远端回显。预览默认开启，独立于 F2 光标动画。首个单独英文字母为识别拖入路径保留约 16 毫秒等待，实际发送时间取决于事件循环。
+
+## 自动读取 OpenSSH 配置
+
+打开连接中心或导入保险库后自动读取 `%USERPROFILE%\.ssh\config`，按 `F9` 可重新同步。自定义路径可设置环境变量 `EASYSSH_SSH_CONFIG`，运行 `EasySSH.exe doctor` 查看实际路径。源文件只读，不主动连接服务器，不读取私钥内容。
+
+每个明确的 `Host` 别名生成一个 SSH 连接。支持多个别名、通配符与否定条件、`Include`、`HostName`、`User`、`Port` 和首个 `IdentityFile`。未指定用户名或端口时使用当前 Windows 用户和 22 端口；默认走 SSH Agent。依赖 `ProxyJump`、`ProxyCommand` 或 `HostKeyAlias` 的条目跳过；不执行配置里的命令，不支持复杂 `Match` 条件。
+
+同名手动连接或同一 SSH 目标不会重复创建。自动导入的连接随同名配置更新，手动编辑保存后停止覆盖。删除导入项后不再自动添加该别名。移除源配置不会删除 EasySSH 中已保存的连接。
+
+连接中心按 `F2` 打开外观设置。上下键选项、左右键或空格切换，`Enter` 保存，`Esc` 取消。默认资源柱状图、光标滑动与闪烁关闭。沿用原打字淡入开关。开启后，输入框、编辑器及 SSH/Telnet 光标按 easeOutCubic 滑动 90 ms，输入期间光标常亮，静止 1.5 秒后每 1.2 秒闪烁一次（显示、隐藏各 600 ms）。关闭动画时，SSH 和 Telnet 输入期间也保持光标常亮，停止输入 1.5 秒后恢复系统光标。连续输入从动画当前位置接续，SSH 预览时光标跟随本地输入，其他情况跟随远程光标。空白区域使用分块字符细化横向移动，文字区域按终端单元格显示。
+
+新版用 Ratatui 和 Crossterm 绘制界面。窗口达到 92 列时显示连接详情。SSH 和 Telnet 的远程画面与顶部状态栏独立，`clear` 只清除远程内容。鼠标滚轮查看历史，`Ctrl+]` 断开，SSH 中按 `F4` 进入文件管理。
+
+**从 2.2 升级：** 启动不再询问主密码。按 `F8`，路径直接按 Enter，输入原主密码并确认导入。旧版 `vault.enc` 保持不变。导入是替换而非合并，建议先导入再新建连接。旧版明文配置仍在首次启动时迁移并留下只读的 `*.pre-vault.json` 备份，请妥善保管。指纹继续保存在独立的 `known_hosts` 中。
+
+在 Windows Terminal 内运行 `D:\Projects\EasySSH\EasySSH.exe`。在程序目录执行 `./EasySSH.exe install` 后重启 WT，从下拉菜单选择 EasySSH 或执行 `wt -p EasySSH`。移动 EXE 后重新注册。`uninstall` 仅移除菜单入口，`doctor` 检查环境，`version` 查看版本。
+
+在 WT 设置 → EasySSH → 外观中选择配色方案，或沿用默认配置。程序使用终端 ANSI 色和反色高亮，无需特殊字体。
+
+## 连接
+
+鼠标单击选择连接，双击连接，右键编辑，滚轮移动选择。可直接左键点击底部操作文字。文件页双击目录进入，双击普通文件向另一面板传输，右键切换多选。覆盖和删除需要单独确认。
+
+Telnet 默认端口 23，在远程提示符输入登录信息，Ctrl+] 断开。Telnet 传输明文，不提供文件管理。
+
+每个连接可以在「代理」选择直连、SOCKS5 或 HTTP CONNECT。代理认证可选账密，秘密存入加密保险库。代理失败不会切换为直连，FTP 的被动数据连接也使用所选代理。
+
+按 N 新建，Tab 切换字段，左右键选择协议与认证方式，Ctrl+S 保存。主机只填域名或 IP，IPv6 不加方括号。端口随协议重置。SFTP、FTP 的目录留空时使用当前用户主目录和服务器登录目录。
+
+方向键选择，Enter 连接，Space 收藏，E 编辑，D 删除，/ 搜索后 Enter 应用，Esc 清空，? 帮助，Q 退出。SSH 内输入 `exit` 返回。首次连接通过独立渠道核对主机指纹，变化时会阻止连接。确认服务器确已更换密钥后再手动更新 `%APPDATA%\EasySSH\known_hosts`。
+
+## 认证
+
+SSH / SFTP 选择 Bitwarden 后，按 `F2` 搜索，留空显示所有可用类型，密钥排在前面。已有密码绑定不会自动改成密钥。连接中心按 `E` → `F2` 重选，`Ctrl+S` 后确认保存。
+
+- `[SSH Key]`（类型 5）：用于仅支持 `publickey` 的服务器。保留连接中的 SSH 用户名，绑定所选公钥的 SHA256 指纹。请在 Bitwarden 桌面端登录对应保险库、解锁、启用 SSH Agent 并授权签名。CLI 负责选择，Windows SSH Agent 负责签名；同一管道可能由 Windows OpenSSH 提供。仅使用指纹匹配的密钥，不会尝试其他密钥或回退密码。EasySSH 不保存私钥。换钥后请重新绑定。
+- `[Login]`（类型 1）：使用登录密码，不会回退到 Agent。用户名不同时会提示选择。仅支持交互式登录时，自动填写识别出的隐藏密码提示；验证码需单独输入。SSH 拒绝密码后清除缓存，不自动重试。FTP 只显示此类型。
+
+连接中心按 `F2` → `B` 设置 Bitwarden。程序依次查找进程、系统、用户 PATH 下的 `bw.exe`，`doctor` 显示实际路径。默认读取 `bw status` 中的服务器和账号。旧版已保存的凭据首次使用时需重新确认地址和密码。
+
+自部署 Bitwarden 或兼容的 Vaultwarden：在「服务器」按 `Ctrl+U` 清空并输入 HTTPS 服务器根地址，如 `https://vault.example.com:8443`，不要填 `/api` 或网页的 `/#/` 地址。证书必须受 CLI 信任。Tab 切换账号和主密码，`Ctrl+S` 核对服务器和程序路径后保存。主密码留空则使用手动解锁，再次保存时留空会移除原保存的密码。
+
+若当前 CLI 登录的服务器和邮箱匹配，直接复用；否则在 `%APPDATA%\EasySSH\bw-profiles` 按服务器和邮箱分隔 CLI 数据，通过官方 CLI 登录，按提示完成双因素认证。切换不会注销默认 CLI 账号，验证失败不覆盖原设置。`F8` 清除 EasySSH 保存的服务器及凭据并恢复默认 CLI，不会注销独立 CLI 或删除服务器上的条目。
+
+账号与主密码由 Windows DPAPI 加密，独立存放在 `%APPDATA%\EasySSH\bitwarden.local.enc`，不随连接导入导出。同一 Windows 账户下的其他程序也可以解密；不希望保存主密码时，保留手动解锁或使用 `BW_SESSION`。保存凭据不会跳过 CLI 登录和双因素认证。
+
+- SSH Agent：在 Bitwarden 桌面版设置中启用 SSH Agent，解锁保险库并授权签名。Windows OpenSSH Agent 共用同一管道，`doctor` 只能检测管道，不能识别提供者。可填 `SHA256:...` 指纹限定密钥。
+- 本地私钥：填写绝对路径，加密密钥在连接时要求输入口令。
+- 临时密码：连接时输入，不回显。FTP 会明文传输凭据和文件，优先选择 SFTP。
+- Bitwarden 密码：安装官方 CLI（`winget install --id Bitwarden.CLI -e`），重开终端执行 `bw login`，必要时 `bw sync`。只有桌面端、PATH 中没有 `bw.exe` 时，密码条目选择不可用。切换到 Bitwarden 即可搜索，留空列出全部登录条目，上下键和 Enter 或鼠标选择，F2 重选。没有 `BW_SESSION` 时仍需解锁 CLI。选定条目认证失败不会回退 Agent，条目密码只在进程内缓存。
+
+连接、设置和代理密码以 AES-256-GCM 存放在 `%APPDATA%\EasySSH\vault.local.enc`，密钥由当前 Windows 账户的 DPAPI 保护。同一账户下程序可解锁，离开电脑请锁屏。换机前请加密导出，不要仅复制本地文件。`F7` 导出、`F8` 导入，或执行 `EasySSH.exe export` / `EasySSH.exe import`。首次导出设置至少 12 字符密码；若先导入，则沿用首次导入密码。导出使用 Argon2id（64 MiB、3 轮）及 AES-256-GCM，不包含本地密钥、私钥文件、Bitwarden 密码或会话。EasySSH 密码仅在导入导出时要求，不替代服务器、私钥或 Bitwarden 认证。
+
+## Listary 与搜索
+
+退出 Listary 6，在项目目录用 PowerShell 7 运行 `./Import-ListaryAction.ps1 -WhatIf` 预演，再运行 `./Import-ListaryAction.ps1`。脚本从 `Listary-EasySSH-Upload.action.json` 添加动作并备份 Preferences.json，可用 `-Executable` 指定程序路径。重启 Listary，选中文件使用「EasySSH 上传」动作，选择服务器按 Enter，确认目标目录后才上传。该动作新开 WT 标签，不使用 HTTP API。
+
+本地 `s` 优先启动 Listary，可双击 Ctrl 搜索并使用上传动作，或将路径粘贴回 EasySSH 定位。`Shift+S` 优先使用 Everything CLI `es.exe`，仅有 Everything.exe 时打开其搜索窗口。远端 `s` 使用 SSH 执行 `locate`；无索引时用 `find` 搜当前目录，限同一文件系统、四层、六秒、100 项。
+
+## Linux 运维
+
+连接中心 `F6`、SSH 终端或 SSH/SFTP 文件页 `F10`。点击顶部页签或按 `1`–`6` 切换；`j/k`、滚轮、右侧拖动导轨移动，进程与端口表头固定，左右键横向查看，`/` 过滤，`F5` 刷新，`q` 返回。默认普通权限，`Shift+S` 切换非交互 `sudo -n`，不会保存 sudo 密码。需要已有授权，拒绝时显示错误。远端不安装常驻程序。
+
+- `1` CPU、内存、逐网卡收发及 GPU，每秒采样，保留 120 秒。柱状图与折线图可在连接中心 F2 切换；百分比纵轴为 0–100%，网卡按各自窗口峰值缩放。滚轮或 j/k 查看更多指标。GPU 依次检测 nvidia-smi、rocm-smi、intel_gpu_top。首个差分值需两次采样。网络或命令慢时采样可能延迟。
+- `2` 选中进程按 `x` 确认发送 TERM；`3` 查看 `ss -lntup` 端口和进程。`4` 查看 UFW、firewalld 或 nftables。仅 UFW 支持 `a/d` 增删 `allow 443` 形式的 TCP 规则，逐项确认。操作前保留独立恢复通道。
+- `5` 用 `w` 切换 Caddy/nginx，`s/t` 启停，`b` 备份并检查，`r` 检查后确认重载，`l` 看日志。`e` 从本地 UTF-8 文件更新标准路径 `/etc/caddy/Caddyfile` 或 `/etc/nginx/nginx.conf`，先备份再校验，写入后再次校验，失败尝试恢复。取消重载不撤销已写入的有效配置。仅适用于 systemd 标准安装。
+- `6` 查看 journal，`u` 输入空格分隔的服务名。文件页 `.log` 用 `l` 或双击打开，`L` 打开选中的本地或 SSH 文件（最多 12 个）。`Space` 暂停或恢复，`/` 过滤。每秒重新读取各文件最后 64 KiB 中的 250 行，按来源标注，能跟随轮转，不保证完整记录突发日志。
+
+## 文件管理
+
+在列表中选中 SSH、SFTP 或 FTP 后按 F4 打开文件管理。SSH 会话内按 F4 可复用现有连接打开 SFTP，`q` 返回会话。首次正常退出会话时只补录空目录，使用本地工作目录及服务器登录目录。SSH 服务器禁用 SFTP 时不补录远端路径。
+
+`Enter`、`Shift+左键`、右键切换标记；`Shift+↑/↓` 从光标开始连续扩选，反向移动收缩选区并保留原先已标记的项目。`l` 或 `→` 进入目录、打开日志。`Ctrl+Alt+C` 复制所选路径，`Ctrl+Shift+C` 留给 WT。`F5` 将选中项传至另一侧当前目录，同名时确认覆盖。若 WT 拦截 Shift 鼠标事件，请使用右键或 Space。
+
+`E` 编辑光标所在的本地、SFTP 或 FTP 文件，仅支持 1 MiB 以内的 UTF-8 文本。方向键或鼠标定位，`Ctrl+S` 保存并返回，`Esc` 退出，未保存时确认丢弃。保存前重新核对原文，发现外部改动拒绝覆盖。远端通过临时文件和重命名替换，需要目录写入权限；替换可能改变所有者、ACL 等元数据，重要文件先备份。FTP 需支持 SIZE。
+
+从资源管理器拖入文件或目录后，先核对来源和目标，再按 Enter 上传，Esc 取消，不自动覆盖。SSH 依次尝试 OSC 7 目录报告、Linux 同会话终端进程的工作目录和常见提示符。tmux、嵌套 shell、权限限制或 SFTP 路径隔离可能导致识别偏差。无法识别时提示核对连接默认目录或登录目录。文件页使用远程面板当前目录。粘贴带盘符的绝对路径也可触发；含空格时请用双引号包裹。
+
+左本地右远程，窄屏只显示活动面板。文件页使用 Yazi 风格按键。`h` 回上层，`j/k` 下移或上移，`l` 进入目录，`gg/G` 首项或末项，`Ctrl+U/D` 半页移动。`/` 查找当前目录，`n/N` 下一个或上一个。`Ctrl+L` 输入路径，`F9` 刷新。
+
+`Space` 多选，`v` 范围选择，`Ctrl+A` 全选，`Ctrl+R` 反选。`y` 复制后用 `Tab` 切换到另一侧，进入目标目录按 `p` 传输。`Y` 取消复制。`a` 新建文件，名称末尾加 `/` 建目录，`r` 重命名，`d` 永久删除。含目录时先确认所选项，再核对递归统计并输入 `DELETE` 后按 Enter。检测到链接、受限名称或目录清单变化时中止。删除开始后发生错误可能部分完成，不可撤销。`Esc` 清除选择，`q` 返回，`?` 查看帮助。
+
+目录按层复制。覆盖确认适用于整批同名文件；不跟随链接，不支持 Windows 不兼容名称。文件先写临时文件再改名，服务器不允许替换时会提示失败。取消会在下一次读写之间生效，不撤销已完成的文件；断网时可能残留 `.easyssh-*.part`。仅支持普通 FTP，不支持 FTPS。
+
+## 构建
+
+Windows x64，安装 Rust 和对应的 C 编译工具链。在项目目录运行 `cargo build --locked --release`，生成 `target\release\easyssh.exe`。退出旧实例后将构建产物复制为项目根目录的 `EasySSH.exe`，即可沿用 WT 入口。
+
+`cargo clippy --locked --release -- -D warnings` 检查 Rust 代码。构建完成后，用 `uv run --with pyftpdlib --with asyncssh --with pywinpty python -X utf8 smoke.py` 在临时目录中测试四种协议。测试仅监听本机回环地址。FTP 文件列表依赖服务器支持 MLSD。

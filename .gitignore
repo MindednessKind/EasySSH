@@ -1,0 +1,9 @@
+/target/
+*.exe
+*.exe~
+*.previous
+__pycache__/
+.env
+vault.enc
+known_hosts
+*.pre-vault.json
