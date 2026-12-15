@@ -129,6 +129,13 @@ async def run(root):
             initial=await send('', '连接中心', .8)
             if protocol=='SSH':
                 assert 'imported-demo' in initial
+                await send('\x06', '全选')
+                await send('imported-xdemo', '没有匹配')
+                await send('\x01ssh', 'imported-demo')
+                await send('\x1b')
+                await send('\x0e', '连接设置')
+                await send('example\x1b[D')
+                await send('\x1b', '连接中心')
                 await send('\x1bOQ','外观设置')
                 await send(' ','折线')
                 await send('j ','开启')
@@ -215,8 +222,13 @@ async def run(root):
                 sample.write_bytes(b'TEST')
                 await send('\x13','已保存')
                 assert sample.read_bytes()==b'abc\nTEST'
+                await send('\x1bOQ','重命名')
+                await send('\x1b')
                 await send('\r','◆')
-                await send('\x1b[15~',delay=.65)
+                await send('\x03','已复制')
+                await send('\t')
+                await send('\x16','传输完成',.8)
+                await send('\t')
                 assert (remote/sample.name).read_bytes()==b'abc\nTEST'
                 (remote/sample.name).write_bytes(b'OLD')
                 await send('\x1b[15~','覆盖确认')

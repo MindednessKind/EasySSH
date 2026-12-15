@@ -22,10 +22,15 @@ fn label(value: &str) -> &str {
 fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
     let has_bw = network::bw_path().is_some();
     let mut focus = 0usize;
+    let mut last_focus = 0;
     let mut note = String::new();
     let mut binding = false;
-    let mut caret = Caret::default();
+    let mut caret = Input::default();
     loop {
+        if focus != last_focus {
+            caret = Input::default();
+            last_focus = focus;
+        }
         let mut fields = vec!["名称", "协议", "主机", "端口"];
         if host.protocol != "Telnet" {
             fields.extend(["用户名", "认证"]);
@@ -101,10 +106,10 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                         format!("{} {saved}", host.bw_type())
                     }
                 } else if field == "代理密码" {
-                    if value.is_empty() && !host.proxy_secret_ref.is_empty() {
+                    if !active && value.is_empty() && !host.proxy_secret_ref.is_empty() {
                         "已保存 · 输入替换".into()
                     } else {
-                        "•".repeat(value.chars().count())
+                        masked(value)
                     }
                 } else if active {
                     value.clone()
@@ -119,13 +124,9 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                     format!("  {field}").fg(if active { ACCENT } else { DIM }),
                     name,
                 );
-                if active
-                    && !matches!(
-                        field,
-                        "协议" | "认证" | "代理" | "代理认证" | "认证条目" | "代理密码"
-                    )
+                if active && !matches!(field, "协议" | "认证" | "代理" | "代理认证" | "认证条目")
                 {
-                    caret.input_line(frame, content, &clean(&shown), HOT);
+                    caret.input_line(frame, content, &clean(&shown));
                 } else {
                     frame.render_widget(
                         Paragraph::new(clean(&shown)).style(if active {
@@ -144,7 +145,7 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                     if note.is_empty() && !has_bw && fields[focus] == "认证" {
                         "Bitwarden 不可用 · 需要官方 bw.exe"
                     } else if note.is_empty() {
-                        "Tab 切换   ← → 选择   Ctrl+U 清空   F2 搜索条目"
+                        "Tab 切换   ← → 移动或选择   Ctrl+A 全选   F2 搜索条目"
                     } else {
                         &note
                     }
@@ -176,7 +177,18 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                             .iter()
                             .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
                     {
+                        if focus == *index && caret.click(mouse.column, mouse.row) {
+                            continue;
+                        }
                         focus = *index;
+                        if !matches!(
+                            fields[focus],
+                            "协议" | "认证" | "代理" | "代理认证" | "认证条目"
+                        ) {
+                            last_focus = focus;
+                            caret.focus_at(mouse.column);
+                            continue;
+                        }
                         if mouse.column < rect.x + 16 {
                             continue;
                         }
@@ -304,7 +316,7 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                     "密钥指纹" | "私钥路径" => &mut host.key,
                     _ => continue,
                 };
-                edit(value, &event)
+                caret.edit(value, &event)
             }
         }
     }
@@ -327,7 +339,7 @@ pub async fn run(
     let mut search = false;
     let mut click = Click::default();
     let mut modal = "";
-    let mut caret = Caret::default();
+    let mut caret = Input::default();
     let legacy = vault.legacy_path().is_some();
     if hosts.is_empty() && legacy {
         note = "已检测到旧版保险库 · 按 F8 后直接 Enter 导入原连接".into()
@@ -336,13 +348,15 @@ pub async fn run(
         note = format!("等待上传 {} · 选择连接后 Enter", path.display())
     }
     loop {
+        let needle = query.to_lowercase();
         let mut list: Vec<_> = hosts
             .iter()
             .enumerate()
             .filter(|(_, host)| {
-                format!("{} {}", host.name, host.target())
-                    .to_lowercase()
-                    .contains(&query.to_lowercase())
+                needle.is_empty()
+                    || format!("{} {} {}", host.name, host.protocol, host.target())
+                        .to_lowercase()
+                        .contains(&needle)
             })
             .map(|(index, _)| index)
             .collect();
@@ -354,24 +368,213 @@ pub async fn run(
         let current = list.get(pos).copied();
         let mut hits = vec![];
         let mut rows = vec![];
-        screen.draw(|frame|{let area=frame.area();let [header,filter,body,message,footer]=Layout::vertical([Constraint::Length(2),Constraint::Length(1),Constraint::Min(1),Constraint::Length(1),Constraint::Length(1)]).areas(area);
- banner(frame,header,"连接中心",&format!("{} 个连接   ·   {} 个收藏",list.len(),hosts.iter().filter(|host|host.favorite).count()));
- if search{caret.input_line(frame,filter,&format!("  /  {query}"),Style::new().cyan())}else{frame.render_widget(if query.is_empty(){"  /  搜索连接、地址或用户名".to_string().dark_gray()}else{format!("  /  {query}   ·   Esc 清除").cyan()},filter);}
- let [table,side]=Layout::horizontal([Constraint::Min(1),Constraint::Length(if area.width>=92{32}else{0})]).areas(body);
- let inner=card(frame,table,"我的连接",true);let count=inner.height.saturating_sub(2) as usize;let start=(pos+1).saturating_sub(count);
- let columns=[Constraint::Percentage(37),Constraint::Length(10),Constraint::Min(1)];let [name,proto,address]=Layout::horizontal(columns).areas(row(inner,0));frame.render_widget("    名称".fg(DIM),name);frame.render_widget("协议".fg(DIM),proto);frame.render_widget("目标地址".fg(DIM),address);
- if list.is_empty(){frame.render_widget(Paragraph::new(if hosts.is_empty()&&legacy{"F8 导入旧版连接 · N 新建"}else if hosts.is_empty(){"＋  按 N 添加第一个连接"}else{"无匹配结果 · Esc 清空"}).centered().cyan(),row(inner,inner.height/2))}
- for (offset,index) in list.iter().skip(start).take(count).enumerate(){let host=&hosts[*index];let line=row(inner,offset as u16+2);let active=pos==offset+start;let [name,proto,address]=Layout::horizontal(columns).areas(line);let style=if active{HOT}else{Style::default()};frame.render_widget(Block::new().style(style),line);frame.render_widget(format!(" {}  {}",if host.favorite{"★"}else if active{"›"}else{" "},clean(&host.name)).set_style(style),name);frame.render_widget(clean(&host.protocol).fg(if active{Color::Black}else{match host.protocol.as_str(){"SSH"=>Color::Green,"SFTP"=>ACCENT,_=>Color::Yellow}}),proto);frame.render_widget(clean(&host.address()).set_style(style),address);rows.push((line,offset+start));}
- if side.width>0{let inner=card(frame,side,"连接详情",false);if let Some(index)=current{let host=&hosts[index];let auth=if host.auth=="bw"{format!("{} Bitwarden",host.bw_type())}else{label(&host.auth).to_owned()};for (offset,(title,value)) in [("服务器",host.name.as_str()),("用户名",&host.user),("认证方式",&auth),("网络",label(&host.proxy)),("远程目录",&host.remote)].iter().enumerate(){frame.render_widget(format!("  {title}").fg(DIM),row(inner,1+offset as u16*3));frame.render_widget(format!("  {}",if value.is_empty(){"—".into()}else{clean(value)}).bold(),row(inner,2+offset as u16*3));}}}
-            frame.render_widget(if note.is_empty(){"  双击连接   ·   右键编辑   ·   Space 收藏   ·   F9 同步 SSH config".to_string().fg(DIM)}else{format!("  {}",clean(&note)).yellow()},message);
- hits=buttons(frame,footer,if search{&[("Enter","应用"),("Esc","清空")]}else{&[("N","新建"),("Enter","连接"),("F2","设置"),("F4","文件"),("F6","运维"),("/","搜索"),("E","编辑"),("D","删除"),("F7","导出"),("F8","导入"),("?","帮助"),("Q","退出")]});
- if !modal.is_empty(){
- let panel=popup(frame,56,8,modal);
- let text=if modal=="帮助"{"  j/k 移动   Space 收藏   / 搜索\n  Enter 连接   F4 文件管理   Q 退出\n  文件页按 ? 查看 Yazi 操作".into()}else{format!("  确认删除「{}」？",clean(&hosts[current.unwrap()].name))};
- frame.render_widget(Paragraph::new(text),panel);
- hits=buttons(frame,row(panel,4),if modal=="帮助"{&[("Esc","返回")]}else{&[("Esc","取消"),("y","删除")]})
- }
- })?;
+        let mut page = 1;
+        let mut render = |frame: &mut Frame| {
+            let area = frame.area();
+            let [header, filter, body, message, footer] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            banner(
+                frame,
+                header,
+                "连接中心",
+                &format!(
+                    "{} / {} 个连接    ★ {} 收藏",
+                    list.len(),
+                    hosts.len(),
+                    hosts.iter().filter(|host| host.favorite).count()
+                ),
+            );
+            let [icon, field, hint] = Layout::horizontal([
+                Constraint::Length(9),
+                Constraint::Min(1),
+                Constraint::Length(if area.width >= 65 { 19 } else { 0 }),
+            ])
+            .areas(filter);
+            frame.render_widget(Block::new().bg(PANEL), filter);
+            frame.render_widget("  / 搜索 ".fg(ACCENT).bold(), icon);
+            if search {
+                caret.input_line(frame, field, &query)
+            } else if query.is_empty() {
+                frame.render_widget("名称、协议、地址或用户名".fg(DIM), field);
+            } else {
+                frame.render_widget(query.as_str().fg(ACCENT), field);
+            }
+            frame.render_widget(
+                if search {
+                    "↑ ↓ 选择   ↵ 应用"
+                } else if query.is_empty() {
+                    "Ctrl+F  搜索连接"
+                } else {
+                    "Esc  清除筛选"
+                }
+                .fg(DIM),
+                hint,
+            );
+            let [table, side] = Layout::horizontal([
+                Constraint::Min(1),
+                Constraint::Length(if area.width >= 92 { 32 } else { 0 }),
+            ])
+            .areas(body);
+            let inner = card(frame, table, "我的连接", true);
+            let count = inner.height.saturating_sub(2) as usize;
+            page = count.max(1);
+            let start = (pos + 1).saturating_sub(count);
+            let columns = [
+                Constraint::Percentage(37),
+                Constraint::Length(10),
+                Constraint::Min(1),
+            ];
+            let [name, proto, address] = Layout::horizontal(columns).areas(row(inner, 0));
+            frame.render_widget("    名称".fg(DIM), name);
+            frame.render_widget("协议".fg(DIM), proto);
+            frame.render_widget("目标地址".fg(DIM), address);
+            if list.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(if hosts.is_empty() && legacy {
+                        "F8 导入旧版连接 · N 新建"
+                    } else if hosts.is_empty() {
+                        "按 N 添加第一个连接"
+                    } else {
+                        "没有匹配的连接，按 Esc 清空搜索"
+                    })
+                    .centered()
+                    .fg(ACCENT),
+                    row(inner, inner.height / 2),
+                )
+            }
+            for (offset, index) in list.iter().skip(start).take(count).enumerate() {
+                let host = &hosts[*index];
+                let line = row(inner, offset as u16 + 2);
+                let active = pos == offset + start;
+                let [name, proto, address] = Layout::horizontal(columns).areas(line);
+                let style = if active { SELECTED } else { Style::default() };
+                frame.render_widget(Block::new().style(style), line);
+                frame.render_widget(
+                    Line::from(vec![
+                        if active {
+                            "▌ ".fg(ACCENT)
+                        } else {
+                            "  ".into()
+                        },
+                        if host.favorite {
+                            "★ ".fg(Color::Rgb(247, 198, 107))
+                        } else {
+                            "  ".into()
+                        },
+                        clean(&host.name).into(),
+                    ]),
+                    name,
+                );
+                frame.render_widget(
+                    clean(&host.protocol).fg(match host.protocol.as_str() {
+                        "SSH" => ACCENT,
+                        "SFTP" => Color::Rgb(144, 190, 255),
+                        _ => Color::Yellow,
+                    }),
+                    proto,
+                );
+                frame.render_widget(clean(&host.address()).set_style(style), address);
+                rows.push((line, offset + start));
+            }
+            if side.width > 0 {
+                let inner = card(frame, side, "连接详情", false);
+                if let Some(index) = current {
+                    let host = &hosts[index];
+                    let auth = if host.auth == "bw" {
+                        format!("{} Bitwarden", host.bw_type())
+                    } else {
+                        label(&host.auth).to_owned()
+                    };
+                    for (offset, (title, value)) in [
+                        ("服务器", host.name.as_str()),
+                        ("用户名", &host.user),
+                        ("认证方式", &auth),
+                        ("网络", label(&host.proxy)),
+                        ("远程目录", &host.remote),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        frame.render_widget(
+                            format!("  {title}").fg(DIM),
+                            row(inner, 1 + offset as u16 * 3),
+                        );
+                        frame.render_widget(
+                            format!(
+                                "  {}",
+                                if value.is_empty() {
+                                    "—".into()
+                                } else {
+                                    clean(value)
+                                }
+                            )
+                            .bold(),
+                            row(inner, 2 + offset as u16 * 3),
+                        );
+                    }
+                }
+            }
+            frame.render_widget(
+                if note.is_empty() {
+                    if search {
+                        "  Ctrl+A 全选   Shift+←/→ 选字   Ctrl+←/→ 按词移动"
+                    } else {
+                        "  双击连接   右键编辑   Space 收藏   F9 同步 SSH config"
+                    }
+                    .to_string()
+                    .fg(DIM)
+                } else {
+                    format!("  {}", clean(&note)).yellow()
+                },
+                message,
+            );
+            hits = buttons(
+                frame,
+                footer,
+                if search {
+                    &[("Enter", "应用"), ("Esc", "清空")]
+                } else {
+                    &[
+                        ("Enter", "连接"),
+                        ("N", "新建"),
+                        ("E", "编辑"),
+                        ("F4", "文件"),
+                        ("F6", "运维"),
+                        ("F2", "设置"),
+                        ("?", "帮助"),
+                        ("Q", "退出"),
+                        ("D", "删除"),
+                        ("F7", "导出"),
+                        ("F8", "导入"),
+                    ]
+                },
+            );
+            if !modal.is_empty() {
+                let panel = popup(frame, 56, 8, modal);
+                let text = if modal == "帮助" {
+                    "  ↑ ↓ 移动   Space 收藏   Ctrl+F 搜索\n  Ctrl+N 新建   Ctrl+E 编辑   Del 删除\n  Enter 连接   F4 文件管理   Q 退出".into()
+                } else {
+                    format!("  确认删除「{}」？", clean(&hosts[current.unwrap()].name))
+                };
+                frame.render_widget(Paragraph::new(text), panel);
+                hits = buttons(
+                    frame,
+                    row(panel, 4),
+                    if modal == "帮助" {
+                        &[("Esc", "返回")]
+                    } else {
+                        &[("Esc", "取消"), ("y", "删除")]
+                    },
+                )
+            }
+        };
+        screen.draw(&mut render)?;
         let Some(event) = caret.input_event()? else {
             continue;
         };
@@ -387,7 +590,13 @@ pub async fn run(
                     } else if !modal.is_empty() {
                         continue;
                     } else if mouse.row == 2 {
-                        "/".into()
+                        if search {
+                            caret.click(mouse.column, mouse.row);
+                        } else {
+                            caret.focus_at(mouse.column);
+                            search = true;
+                        }
+                        continue;
                     } else if let Some((_, index)) = rows
                         .iter()
                         .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
@@ -415,14 +624,26 @@ pub async fn run(
         note.clear();
         if search {
             match action.as_str() {
-                "Enter" => search = false,
+                "Enter" | "Tab" => {
+                    search = false;
+                    caret = Input::default();
+                }
+                "Up" => pos = pos.saturating_sub(1),
+                "Down" => pos += 1,
+                "PageUp" => pos = pos.saturating_sub(page),
+                "PageDown" => pos += page,
+                "Ctrl+F" => caret.select_all(&query),
                 "Esc" => {
+                    selected = current;
                     query.clear();
                     search = false
                 }
                 _ => {
-                    edit(&mut query, &event);
-                    pos = 0
+                    let old = query.clone();
+                    caret.edit(&mut query, &event);
+                    if query != old {
+                        pos = 0;
+                    }
                 }
             }
             continue;
@@ -473,12 +694,25 @@ pub async fn run(
                 };
                 screen = Screen::open()?;
             }
-            "/" => search = true,
-            "Esc" => query.clear(),
+            "/" | "Ctrl+F" => {
+                search = true;
+                caret = Input::default();
+                if action == "Ctrl+F" {
+                    caret.select_all(&query);
+                }
+            }
+            "Home" => pos = 0,
+            "End" => pos = list.len().saturating_sub(1),
+            "PageUp" => pos = pos.saturating_sub(page),
+            "PageDown" => pos += page,
+            "Esc" => {
+                selected = current;
+                query.clear();
+            }
             "Up" | "k" => pos = pos.saturating_sub(1),
             "Down" | "j" => pos += 1,
-            "N" | "n" | "E" | "e" => {
-                let index = if action.eq_ignore_ascii_case("n") {
+            "N" | "n" | "Ctrl+N" | "E" | "e" | "Ctrl+E" => {
+                let index = if action.eq_ignore_ascii_case("n") || action == "Ctrl+N" {
                     None
                 } else if current.is_some() {
                     current
@@ -514,7 +748,7 @@ pub async fn run(
                             selected = current;
                             vault.set_hosts(&hosts)?
                         }
-                        "d" | "D" => modal = "删除连接",
+                        "d" | "D" | "Delete" => modal = "删除连接",
                         "F6" => {
                             let host = hosts[index].clone();
                             if host.protocol == "SSH" || host.protocol == "SFTP" {

@@ -17,7 +17,8 @@ use std::{
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
-pub const DIM: Color = Color::DarkGray;
+use unicode_segmentation::UnicodeSegmentation;
+pub const DIM: Color = Color::Rgb(149, 166, 190);
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -155,34 +156,6 @@ impl Caret {
             }
         }
     }
-    pub fn input_line(&mut self, frame: &mut Frame, area: Rect, value: &str, style: Style) {
-        if area.is_empty() {
-            return;
-        }
-        if !appearance().bounce {
-            frame.render_widget(Paragraph::new(format!("{value}▏")).style(style), area);
-            return;
-        }
-        if self
-            .motion
-            .as_ref()
-            .is_some_and(|motion| motion.target.y != area.y)
-        {
-            *self = Self::default();
-        }
-        let width = Span::raw(value).width();
-        let scroll = width.saturating_sub(area.width as usize - 1);
-        frame.render_widget(
-            Paragraph::new(value)
-                .style(style)
-                .scroll((0, scroll.min(u16::MAX as usize) as u16)),
-            area,
-        );
-        self.show(
-            frame,
-            Position::new(area.x + (width - scroll) as u16, area.y),
-        );
-    }
     pub fn input_event(&mut self) -> Result<Option<Event>> {
         let event = self.wait_event()?;
         if matches!(event, Some(Event::Key(_) | Event::Paste(_))) {
@@ -228,8 +201,10 @@ fn typing_keeps_cursor_visible_in_both_modes() {
     for bounce in [false, true] {
         apply_appearance(Appearance { bounce, ..original });
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(4, 1)).unwrap();
-        let mut caret = Caret::default();
-        caret.steady_until = Some(Instant::now() - Duration::from_millis(100));
+        let mut caret = Caret {
+            steady_until: Some(Instant::now() - Duration::from_millis(100)),
+            ..Default::default()
+        };
         let target = Position::new(1, 0);
         terminal.draw(|frame| caret.show(frame, target)).unwrap();
         caret.activity();
@@ -352,7 +327,15 @@ pub fn clipboard(text: &str) -> Result<String> {
     anyhow::ensure!(child.wait()?.success(), "复制失败");
     Ok("已复制到剪贴板".into())
 }
-pub const ACCENT: Color = Color::Cyan;
+pub const ACCENT: Color = Color::Rgb(100, 218, 208);
+pub const PANEL: Color = Color::Rgb(24, 36, 54);
+pub const FIELD: Style = Style::new()
+    .fg(Color::Rgb(236, 246, 255))
+    .bg(Color::Rgb(34, 57, 76));
+pub const SELECTED: Style = Style::new()
+    .fg(Color::Rgb(241, 250, 255))
+    .bg(Color::Rgb(28, 67, 84))
+    .add_modifier(Modifier::BOLD);
 pub const HOT: Style = Style::new()
     .bg(ACCENT)
     .fg(Color::Black)
@@ -419,11 +402,19 @@ pub fn row(area: Rect, index: u16) -> Rect {
     )
 }
 pub fn card(frame: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
-    let color = if active { ACCENT } else { DIM };
+    let color = if active {
+        ACCENT
+    } else {
+        Color::Rgb(75, 97, 123)
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(color)
-        .title(format!("  {title}  ").fg(color).bold());
+        .title(
+            format!("  {title}  ")
+                .fg(if active { ACCENT } else { DIM })
+                .bold(),
+        );
     let inner = block.inner(area);
     frame.render_widget(block, area);
     inner
@@ -452,22 +443,20 @@ pub fn popup(frame: &mut Frame, width: u16, height: u16, title: &str) -> Rect {
     card(frame, rect, title, true)
 }
 pub fn buttons(frame: &mut Frame, area: Rect, actions: &[(&str, &str)]) -> Vec<(Rect, String)> {
+    if area.is_empty() {
+        return vec![];
+    }
     let mut left = area.x;
     let mut hits = vec![];
     for &(key, label) in actions {
         let line = Line::from(vec![
-            format!(" {key} ").set_style(HOT),
-            format!(" {label}  ").bold(),
+            format!(" {key} ").fg(ACCENT).bg(PANEL).bold(),
+            format!(" {label}  ").fg(Color::Rgb(198, 211, 229)),
         ]);
-        let rect = Rect::new(
-            left,
-            area.y,
-            (line.width() as u16).min(area.right().saturating_sub(left)),
-            1,
-        );
-        if rect.width < 2 {
+        if line.width() > area.right().saturating_sub(left) as usize {
             break;
         }
+        let rect = Rect::new(left, area.y, line.width() as u16, 1);
         frame.render_widget(line, rect);
         left = rect.right();
         hits.push((rect, key.to_string()));
@@ -514,17 +503,323 @@ impl Click {
         }
     }
 }
-pub fn edit(value: &mut String, event: &Event) {
-    match event {
-        Event::Key(key) => match key.code {
-            Key::Char('u') if key.modifiers.contains(Mods::CONTROL) => value.clear(),
-            Key::Char(ch) if !ch.is_control() => value.push(ch),
-            Key::Backspace => {
-                value.pop();
+// Positions are grapheme indices. Keep only geometry here, never field contents.
+#[derive(Default)]
+pub struct Input {
+    caret: Caret,
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+    start: usize,
+    area: Rect,
+    stops: Vec<u16>,
+    focus_click: Option<u16>,
+}
+pub fn masked(value: &str) -> String {
+    "•".repeat(value.graphemes(true).count())
+}
+
+impl Input {
+    // Inactive fields show the beginning of the line. Resolve the first click
+    // against that view before scrolling the focused field to its cursor.
+    pub fn focus_at(&mut self, column: u16) {
+        *self = Self {
+            focus_click: Some(column),
+            ..Self::default()
+        };
+    }
+    pub fn select_all(&mut self, value: &str) {
+        self.anchor = Some(0);
+        self.cursor = Some(value.graphemes(true).count());
+    }
+    pub fn input_event(&mut self) -> Result<Option<Event>> {
+        self.caret.input_event()
+    }
+    pub fn click(&mut self, x: u16, y: u16) -> bool {
+        if !self.area.contains((x, y).into()) {
+            return false;
+        }
+        let col = x - self.area.x;
+        self.cursor = Some(
+            self.start
+                + self
+                    .stops
+                    .iter()
+                    .rposition(|&stop| stop <= col)
+                    .unwrap_or(0),
+        );
+        self.anchor = None;
+        self.caret.activity();
+        true
+    }
+    pub fn input_line(&mut self, frame: &mut Frame, area: Rect, value: &str) {
+        self.area = area;
+        if area.is_empty() {
+            return;
+        }
+        let chars = value.graphemes(true).collect::<Vec<_>>();
+        if let Some(column) = self.focus_click.take()
+            && (area.x..area.right()).contains(&column)
+        {
+            let mut x = area.x;
+            self.cursor = Some(
+                chars
+                    .iter()
+                    .take_while(|ch| {
+                        x = x.saturating_add(Span::raw(**ch).width() as u16);
+                        x <= column
+                    })
+                    .count(),
+            );
+            self.caret.activity();
+        }
+        let pos = self.cursor.unwrap_or(chars.len()).min(chars.len());
+        let anchor = self.anchor.unwrap_or(pos).min(chars.len());
+        let mut width = 0;
+        let mut first = pos;
+        // Keep the viewport stable while moving left within a long field.
+        let floor = self.start.min(pos);
+        while first > floor {
+            let w = Span::raw(chars[first - 1]).width();
+            if width + w >= area.width as usize {
+                break;
             }
-            _ => {}
-        },
-        Event::Paste(text) => value.push_str(&crate::clean(text)),
-        _ => {}
+            first -= 1;
+            width += w;
+        }
+        let mut extent = width;
+        for ch in &chars[pos..] {
+            extent += Span::raw(*ch).width();
+            if extent >= area.width as usize {
+                break;
+            }
+        }
+        while first > 0 && extent < area.width as usize - 1 {
+            let w = Span::raw(chars[first - 1]).width();
+            if extent + w >= area.width as usize {
+                break;
+            }
+            first -= 1;
+            width += w;
+            extent += w;
+        }
+        if self.start != first
+            || self
+                .caret
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.target.y != area.y)
+        {
+            self.caret.motion = None;
+        }
+        self.start = first;
+        self.stops.clear();
+        self.stops.push(0);
+        frame.render_widget(Block::new().style(FIELD), area);
+        let mut x = 0;
+        for (index, &ch) in chars.iter().enumerate().skip(first) {
+            let w = Span::raw(ch).width() as u16;
+            if w > area.width - x {
+                break;
+            }
+            let style = if (pos.min(anchor)..pos.max(anchor)).contains(&index) {
+                HOT
+            } else {
+                FIELD
+            };
+            frame
+                .buffer_mut()
+                .set_stringn(area.x + x, area.y, ch, w as usize, style);
+            x += w;
+            self.stops.push(x);
+        }
+        self.caret
+            .show(frame, Position::new(area.x + width as u16, area.y));
+    }
+    pub fn edit(&mut self, value: &mut String, event: &Event) {
+        if let Event::Mouse(mouse) = event {
+            if mouse.kind == Mouse::Down(Button::Left) {
+                self.click(mouse.column, mouse.row);
+            }
+            return;
+        }
+        if let Event::Key(key) = event
+            && matches!(key.code, Key::Char('a' | 'A'))
+            && key.modifiers == Mods::CONTROL
+        {
+            self.select_all(value);
+            return;
+        }
+        let chars = value.grapheme_indices(true).collect::<Vec<_>>();
+        let n = chars.len();
+        let pos = self.cursor.unwrap_or(n).min(n);
+        let anchor = self.anchor.unwrap_or(pos).min(n);
+        let (mut lo, mut hi) = (pos.min(anchor), pos.max(anchor));
+        let word = |i: usize| {
+            chars[i]
+                .1
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        };
+        let prev = || {
+            let mut i = pos;
+            while i > 0 && !word(i - 1) {
+                i -= 1
+            }
+            while i > 0 && word(i - 1) {
+                i -= 1
+            }
+            i
+        };
+        let next = || {
+            let mut i = pos;
+            while i < n && word(i) {
+                i += 1
+            }
+            while i < n && !word(i) {
+                i += 1
+            }
+            i
+        };
+        let insert = match event {
+            Event::Paste(text) => {
+                let text = crate::clean(text);
+                if text.is_empty() {
+                    return;
+                }
+                text
+            }
+            Event::Key(key) => {
+                let ctrl = key.modifiers.contains(Mods::CONTROL);
+                let shift = key.modifiers.contains(Mods::SHIFT);
+                match key.code {
+                    Key::Char('u' | 'U') if ctrl => {
+                        value.clear();
+                        *self = Self::default();
+                        return;
+                    }
+                    Key::Left | Key::Right | Key::Home | Key::End => {
+                        self.anchor = shift.then_some(anchor);
+                        self.cursor = Some(match key.code {
+                            Key::Home => 0,
+                            Key::End => n,
+                            Key::Left if !shift && lo != hi => lo,
+                            Key::Right if !shift && lo != hi => hi,
+                            Key::Left if ctrl => prev(),
+                            Key::Right if ctrl => next(),
+                            Key::Left => pos.saturating_sub(1),
+                            _ => (pos + 1).min(n),
+                        });
+                        return;
+                    }
+                    Key::Backspace | Key::Delete => {
+                        if lo == hi {
+                            if key.code == Key::Backspace {
+                                lo = if ctrl { prev() } else { pos.saturating_sub(1) };
+                            } else {
+                                hi = if ctrl { next() } else { (pos + 1).min(n) };
+                            }
+                        }
+                        String::new()
+                    }
+                    Key::Char(ch)
+                        if !ctrl && !key.modifiers.contains(Mods::ALT) && !ch.is_control() =>
+                    {
+                        ch.to_string()
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let byte = |i: usize| chars.get(i).map_or(value.len(), |c| c.0);
+        let range = byte(lo)..byte(hi);
+        let end = range.start + insert.len();
+        value.replace_range(range, &insert);
+        self.cursor = Some(value[..end].graphemes(true).count());
+        self.anchor = None;
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    fn key(code: Key, mods: Mods) -> Event {
+        Event::Key(event::KeyEvent::new(code, mods))
+    }
+    #[test]
+    fn edit_graphemes_and_replace_selection() {
+        let mut input = Input::default();
+        let mut text = "中👩‍💻e\u{301}文".to_owned();
+        input.edit(&mut text, &key(Key::Left, Mods::NONE));
+        input.edit(&mut text, &key(Key::Backspace, Mods::NONE));
+        assert_eq!(text, "中👩‍💻文");
+        input.edit(&mut text, &key(Key::Left, Mods::SHIFT));
+        input.edit(&mut text, &Event::Paste("间".into()));
+        assert_eq!(text, "中间文");
+        input.edit(&mut text, &key(Key::Home, Mods::NONE));
+        input.edit(&mut text, &key(Key::Delete, Mods::NONE));
+        assert_eq!(text, "间文");
+        input.edit(&mut text, &key(Key::Char('a'), Mods::CONTROL));
+        input.edit(&mut text, &key(Key::Char('x'), Mods::NONE));
+        assert_eq!(text, "x");
+    }
+
+    #[test]
+    fn word_movement_and_unhandled_shortcuts() {
+        let mut input = Input::default();
+        let mut text = "dev.example.org".to_owned();
+        input.edit(&mut text, &key(Key::Left, Mods::CONTROL));
+        input.edit(&mut text, &key(Key::Backspace, Mods::CONTROL));
+        input.edit(&mut text, &key(Key::Char('v'), Mods::CONTROL));
+        assert_eq!(text, "dev.org");
+        input.edit(&mut text, &key(Key::Delete, Mods::CONTROL));
+        assert_eq!(text, "dev.");
+    }
+
+    #[test]
+    fn first_click_uses_unscrolled_text() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(10, 1)).unwrap();
+        let mut input = Input::default();
+        let mut text = "中文abcdefghi".to_owned();
+        input.focus_at(5);
+        terminal
+            .draw(|f| input.input_line(f, Rect::new(3, 0, 7, 1), &text))
+            .unwrap();
+        input.edit(&mut text, &key(Key::Char('!'), Mods::NONE));
+        assert_eq!(text, "中!文abcdefghi");
+    }
+
+    #[test]
+    fn hidden_or_truncated_buttons_are_not_clickable() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(12, 1)).unwrap();
+        terminal
+            .draw(|f| {
+                let actions = &[("N", "新建"), ("D", "删除")];
+                assert_eq!(buttons(f, f.area(), actions).len(), 1);
+                assert!(buttons(f, Rect::new(0, 1, 12, 0), actions).is_empty());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn wide_text_scroll_and_mouse_alignment() {
+        for bounce in [false, true] {
+            apply_appearance(Appearance {
+                bounce,
+                ..Default::default()
+            });
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(5, 1)).unwrap();
+            let mut input = Input::default();
+            let mut text = "abcd中文".to_owned();
+            terminal
+                .draw(|f| input.input_line(f, f.area(), &text))
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "中");
+            assert!(input.click(2, 0));
+            input.edit(&mut text, &key(Key::Char('!'), Mods::NONE));
+            assert_eq!(text, "abcd中!文");
+        }
+        apply_appearance(Appearance::default());
     }
 }

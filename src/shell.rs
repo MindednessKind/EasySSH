@@ -27,12 +27,14 @@ fn draw(
     let view = parser.screen();
     screen.draw(|frame| {
         let area = frame.area();
+        frame.render_widget(Block::new().bg(PANEL), row(area, 0));
         frame.render_widget(
-            Paragraph::new(format!(
-                "  ● 已连接   {}   ·   {}   ·   {}:{}",
-                host.name, host.protocol, peer, host.port
-            ))
-            .style(HOT),
+            Line::from(vec![
+                "  ● 已连接  ".fg(ACCENT).bold(),
+                format!(" {} ", host.protocol).set_style(HOT),
+                format!("  {}  ", clean(&host.name)).white().bold(),
+                format!("{}:{}", peer, host.port).fg(DIM),
+            ]),
             row(area, 0),
         );
         let hint = if !note.is_empty() {
@@ -42,7 +44,10 @@ fn draw(
         } else {
             "  Telnet 明文会话    Ctrl+] 断开"
         };
-        frame.render_widget(Paragraph::new(hint).white().on_dark_gray(), row(area, 1));
+        frame.render_widget(
+            Paragraph::new(hint).fg(if note.is_empty() { DIM } else { Color::Yellow }),
+            row(area, 1),
+        );
         for line in 0..area.height.saturating_sub(2) {
             for column in 0..area.width {
                 if let Some(cell) = view.cell(line, column) {
@@ -96,7 +101,15 @@ fn encode(event: Event, application: bool) -> Vec<u8> {
                 Key::Char(ch) => ch.to_string().into_bytes(),
                 Key::Enter => vec![13],
                 Key::Tab => vec![9],
+                Key::Backspace if key.modifiers.contains(Mods::CONTROL) => vec![23],
                 Key::Backspace => vec![127],
+                Key::Left | Key::Right if key.modifiers.contains(Mods::CONTROL) => {
+                    if key.code == Key::Left {
+                        b"\x1b[1;5D".to_vec()
+                    } else {
+                        b"\x1b[1;5C".to_vec()
+                    }
+                }
                 Key::Esc => vec![27],
                 Key::F(index) if (1..=4).contains(&index) => vec![27, 79, 79 + index],
                 Key::F(index) if (5..=12).contains(&index) => format!(
@@ -319,16 +332,48 @@ fn osc_directory() {
     assert_eq!(directory.reported.as_deref(), Some("/home/a b"));
     assert!(decode_path(b"/tmp/%00").is_none());
 }
+// Only wait for more input while this could still be a local drive path.
+fn possible_drop(text: &str) -> bool {
+    if text.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let path = text.strip_prefix(['"', '\'']).unwrap_or(text).as_bytes();
+    match path {
+        [] => !text.is_empty(),
+        [drive, tail @ ..] => {
+            drive.is_ascii_alphabetic() && matches!(tail, [] | [b':'] | [b':', b'\\' | b'/', ..])
+        }
+    }
+}
+
+#[test]
+fn drop_probe_releases_ordinary_shell_input() {
+    for text in ["'hello", "\"ab", "X:1", "a\r", "'\x1b[D", "C:\\tmp\x7f"] {
+        assert!(!possible_drop(text), "{text:?}");
+    }
+    for text in [
+        r"C:\work\demo",
+        r#""D:\work dir\a.txt""#,
+        "'E:/data' 'D:/test'",
+    ] {
+        for end in 1..=text.len() {
+            assert!(possible_drop(&text[..end]), "{text:?} at {end}");
+        }
+    }
+}
+
 async fn interact(host: &Host, peer: &str, client: Option<&Session>, mut link: Link) -> Result<()> {
     let mut screen = Screen::open()?;
     let (width, height) = crossterm::terminal::size()?;
     let mut parser = vt100::Parser::new(height.saturating_sub(2).max(1), width, 5000);
     let mut dirty = true;
     let mut note = String::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(12));
+    let mut tick = tokio::time::interval(Duration::from_millis(8));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut drop_buffer = String::new();
     let mut last = std::time::Instant::now();
     let mut directory = Directory::default();
+    let mut last_key: Option<std::time::Instant> = None;
     let mut caret = Caret::default();
     let mut preview = Preview::default();
     loop {
@@ -419,18 +464,24 @@ async fn interact(host: &Host, peer: &str, client: Option<&Session>, mut link: L
                     if client.is_some() && !data.is_empty() {
                         dirty |= preview.input(parser.screen(), &data, typing);
                     }
+                    // Preserve the drive-letter probe for a new burst, paste or queued path.
+                    // Single letters in an ongoing stream can go straight to SSH.
+                    let continuous = typing
+                        && data.len() == 1
+                        && last_key.is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+                        && !event::poll(Duration::ZERO)?;
+                    last_key = (typing && matches!(data.as_slice(), [32..=126]))
+                        .then(std::time::Instant::now);
                     if client.is_some()
                         && (!drop_buffer.is_empty()
                             || data.first().is_some_and(|byte| {
-                                byte.is_ascii_alphabetic() || matches!(byte, b'"' | b'\'')
+                                (byte.is_ascii_alphabetic() && !continuous)
+                                    || matches!(byte, b'"' | b'\'')
                             }))
                     {
                         drop_buffer.push_str(&String::from_utf8_lossy(&data));
                         last = std::time::Instant::now();
-                        if drop_buffer.len() > 1
-                            && !drop_buffer.starts_with(['"', '\''])
-                            && drop_buffer.as_bytes()[1] != b':'
-                        {
+                        if !possible_drop(&drop_buffer) {
                             link.send(std::mem::take(&mut drop_buffer).into_bytes())
                                 .await?
                         }
@@ -449,12 +500,15 @@ async fn interact(host: &Host, peer: &str, client: Option<&Session>, mut link: L
         } else {
             65
         };
-        if !drop_buffer.is_empty() && last.elapsed() >= Duration::from_millis(wait) {
+        if !drop_buffer.is_empty()
+            && (operations || upload.is_some() || last.elapsed() >= Duration::from_millis(wait))
+        {
             let text = std::mem::take(&mut drop_buffer);
             let paths = files::dropped(&text);
             if paths.is_empty() {
                 link.send(text.into_bytes()).await?
             } else {
+                operations = false;
                 upload = Some(paths)
             }
         }

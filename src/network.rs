@@ -334,7 +334,7 @@ fn bw_invalid_key_never_selects_another_identity() {
 }
 fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizing<String>, bool)> {
     let mut value = Zeroizing::new(String::new());
-    let mut caret = Caret::default();
+    let mut caret = Input::default();
     loop {
         let mut hits = vec![];
         screen.draw(|frame| {
@@ -346,11 +346,11 @@ fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizin
             let area = popup(frame, 76, 8, title);
             frame.render_widget(detail, row(area, 0));
             let display = if secret {
-                "•".repeat(value.chars().count())
+                masked(&value)
             } else {
                 value.to_string()
             };
-            caret.input_line(frame, row(area, 2), &display, HOT);
+            caret.input_line(frame, row(area, 2), &display);
             hits = buttons(
                 frame,
                 row(area, area.height.saturating_sub(1)),
@@ -375,7 +375,7 @@ fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizin
             "Esc" | "Ctrl+C" => bail!("已取消选择"),
             "Enter" => return Ok((value, false)),
             "F5" if !secret => return Ok((value, true)),
-            _ => edit(&mut value, &event),
+            _ => caret.edit(&mut value, &event),
         }
     }
 }

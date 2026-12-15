@@ -1,19 +1,20 @@
 use super::{ui::*, *};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const LIMIT: usize = 1024 * 1024;
 
-fn width(ch: char) -> usize {
-    if ch == '\t' {
+fn width(ch: &str) -> usize {
+    if ch == "\t" {
         4
-    } else if ch.is_control() {
+    } else if ch.starts_with(char::is_control) {
         1
     } else {
-        Span::raw(ch.to_string()).width()
+        Span::raw(ch).width()
     }
 }
 fn locate(line: &str, column: usize) -> usize {
     let mut used = 0;
-    for (offset, ch) in line.char_indices() {
+    for (offset, ch) in line.grapheme_indices(true) {
         used += width(ch);
         if used > column {
             return offset;
@@ -22,26 +23,18 @@ fn locate(line: &str, column: usize) -> usize {
     line.len()
 }
 fn previous(text: &str, pos: usize) -> usize {
-    if text[..pos].ends_with("\r\n") {
-        pos - 2
-    } else {
-        text[..pos]
-            .char_indices()
-            .next_back()
-            .map_or(0, |pair| pair.0)
-    }
+    text[..pos]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(i, _)| i)
 }
 fn next(text: &str, pos: usize) -> usize {
-    if text[pos..].starts_with("\r\n") {
-        pos + 2
-    } else {
-        pos + text[pos..].chars().next().map_or(0, char::len_utf8)
-    }
+    pos + text[pos..].graphemes(true).next().map_or(0, str::len)
 }
 fn display(line: &str, scroll: usize, columns: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
-    for ch in line.chars() {
+    for ch in line.graphemes(true) {
         let size = width(ch);
         used += size;
         if used <= scroll {
@@ -52,12 +45,12 @@ fn display(line: &str, scroll: usize, columns: usize) -> String {
         }
         if used - size < scroll {
             result.push_str(&" ".repeat(used - scroll))
-        } else if ch == '\t' {
+        } else if ch == "\t" {
             result.push_str("    ")
-        } else if ch.is_control() {
+        } else if ch.starts_with(char::is_control) {
             result.push('·')
         } else {
-            result.push(ch)
+            result.push_str(ch)
         }
     }
     result
@@ -94,7 +87,10 @@ pub async fn run(
                 &text[starts[index]..starts.get(index + 1).map_or(text.len(), |end| end - 1)];
             line.strip_suffix('\r').unwrap_or(line)
         };
-        let column = text[starts[current]..pos].chars().map(width).sum::<usize>();
+        let column = text[starts[current]..pos]
+            .graphemes(true)
+            .map(width)
+            .sum::<usize>();
         let mut hits = vec![];
         let mut body = Rect::default();
         screen.draw(|frame| {
@@ -282,4 +278,11 @@ fn cursor_positions() {
     assert_eq!(previous(text, 5), 3);
     assert_eq!(locate(text, 2), 3);
     assert_eq!(display("中文", 1, 3), " 文");
+    let mixed = "e\u{301}👩‍💻中";
+    let emoji = "e\u{301}".len();
+    let chinese = mixed.len() - 3;
+    assert_eq!(next(mixed, emoji), chinese);
+    assert_eq!(previous(mixed, chinese), emoji);
+    assert_eq!(locate(mixed, 2), emoji);
+    assert_eq!(display(mixed, 1, 2), "👩‍💻");
 }

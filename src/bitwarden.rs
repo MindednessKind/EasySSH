@@ -336,8 +336,13 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
         .unwrap_or_else(|| default.server().unwrap_or_default());
     let mut password = Zeroizing::new(String::new());
     let mut focus = 0usize;
-    let mut caret = Caret::default();
+    let mut last_focus = 0;
+    let mut caret = Input::default();
     loop {
+        if focus != last_focus {
+            caret = Input::default();
+            last_focus = focus;
+        }
         let mut hits = vec![];
         screen.draw(|frame| {
             let area = popup(frame, 88, 16, "Bitwarden · 服务器与账号");
@@ -354,17 +359,22 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
             for (index, (title, value)) in [
                 ("服务器", clean(&server)),
                 ("账号", clean(&email)),
-                ("主密码", "•".repeat(password.chars().count())),
+                ("主密码", masked(&password)),
             ]
             .into_iter()
             .enumerate()
             {
                 let rect = row(area, 2 + index as u16 * 2);
-                let line = format!("  {title}    {value}");
+                let [label, field] =
+                    Layout::horizontal([Constraint::Length(12), Constraint::Min(0)]).areas(rect);
+                frame.render_widget(
+                    format!("  {title}").fg(if focus == index { ACCENT } else { DIM }),
+                    label,
+                );
                 if focus == index {
-                    caret.input_line(frame, rect, &line, HOT);
+                    caret.input_line(frame, field, &value);
                 } else {
-                    frame.render_widget(Paragraph::new(line), rect);
+                    frame.render_widget(Paragraph::new(value), field);
                 }
                 hits.push((rect, index.to_string()));
             }
@@ -398,6 +408,12 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
                     continue;
                 };
                 if let Ok(index) = action.parse() {
+                    if focus == index {
+                        caret.click(mouse.column, mouse.row);
+                    } else {
+                        last_focus = index;
+                        caret.focus_at(mouse.column);
+                    }
                     focus = index;
                     continue;
                 }
@@ -500,11 +516,11 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
             }
             _ => {
                 if focus == 0 {
-                    edit(&mut server, &event)
+                    caret.edit(&mut server, &event)
                 } else if focus == 1 {
-                    edit(&mut email, &event)
+                    caret.edit(&mut email, &event)
                 } else {
-                    edit(&mut password, &event)
+                    caret.edit(&mut password, &event)
                 }
             }
         }

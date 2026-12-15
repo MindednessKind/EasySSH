@@ -148,7 +148,7 @@ pub(crate) fn dialog(
 ) -> Result<Option<String>> {
     let editable = initial.is_some();
     let mut value = initial.unwrap_or_default();
-    let mut caret = Caret::default();
+    let mut caret = Input::default();
     loop {
         let mut hits = vec![];
         screen.draw(|frame| {
@@ -159,7 +159,7 @@ pub(crate) fn dialog(
                 Rect::new(inner.x, inner.y, inner.width, inner.height.min(3)),
             );
             if editable {
-                caret.input_line(frame, row(inner, 3), &format!(" {value}"), HOT)
+                caret.input_line(frame, row(inner, 3), &value)
             }
             hits = buttons(
                 frame,
@@ -185,7 +185,7 @@ pub(crate) fn dialog(
             "Esc" | "Ctrl+C" => return Ok(None),
             "Enter" if editable => return Ok(Some(value)),
             "y" | "Y" if !editable => return Ok(Some(value)),
-            _ if editable => edit(&mut value, &event),
+            _ if editable => caret.edit(&mut value, &event),
             _ => {}
         }
     }
@@ -373,6 +373,11 @@ async fn browse(
             match read()? {
                 Event::Key(key) => {
                     click = Click::default();
+                    if key.modifiers == (Mods::CONTROL | Mods::SHIFT)
+                        && matches!(key.code, Key::Char('c' | 'C' | 'v' | 'V'))
+                    {
+                        continue;
+                    }
                     let name = key_name(key);
                     if matches!(key.code, Key::Up | Key::Down)
                         && key.modifiers.contains(Mods::SHIFT)
@@ -393,7 +398,8 @@ async fn browse(
                         notice = clipboard(&paths).unwrap_or_else(|error| error.to_string());
                         continue;
                     }
-                    if matches!(key.code,Key::Char(ch) if ch.is_ascii_alphabetic()||ch=='"'||ch=='\'')
+                    if (key.modifiers - Mods::SHIFT).is_empty()
+                        && matches!(key.code,Key::Char(ch) if ch.is_ascii_alphabetic()||ch=='"'||ch=='\'')
                         && event::poll(Duration::from_millis(12))?
                     {
                         let mut text = name.clone();
@@ -510,7 +516,7 @@ async fn browse(
         };
         let item = pane.items.get(pane.pos).cloned();
         let page = (screen.size()?.height.saturating_sub(8) / 2).max(1) as usize;
-        if matches!(action.as_str(), "q" | "Q" | "Ctrl+C") {
+        if matches!(action.as_str(), "q" | "Q") {
             return Ok(());
         }
         let result:Result<()>=async{match action.as_str(){
@@ -526,16 +532,16 @@ async fn browse(
  "h"|"Left"|"Backspace"=>pane.load(&mut remote,active,parent(active,&pane.dir)).await?,
  "Space"=>{pane.toggle();pane.jump(pane.pos+1)},"v" if !pane.items.is_empty()=>{pane.anchor=if pane.anchor.is_some(){None}else{Some(pane.pos)};pane.jump(pane.pos)},"Ctrl+A"=>pane.marked=(0..pane.items.len()).collect(),"Ctrl+R"=>pane.marked=(0..pane.items.len()).filter(|index|!pane.marked.contains(index)).collect(),"Esc"=>{pane.anchor=None;pane.marked.clear();pane.query.clear()},
  "Ctrl+L"=>if let Some(path)=dialog(&mut screen,"跳转目录","输入路径",Some(pane.dir.clone()))?{pane.load(&mut remote,active,join(active,&pane.dir,&path)).await?},"F9"=>refresh=true,
- "/"|"f"=>if let Some(filter)=dialog(&mut screen,"查找","n 下一个   N 上一个",Some(String::new()))?{pane.query=filter;pane.find(false)},"n"|"N"=>pane.find(action=="N"),
- "a"|"F7"|"r"|"F6"=>{let rename=matches!(action.as_str(),"r"|"F6");let initial=if rename{item.filter(|entry|!entry.blocked).context("无可改名条目")?.name}else{String::new()};if let Some(value)=dialog(&mut screen,if rename{"重命名"}else{"新建"},"目录名称以 / 结尾",Some(initial.clone()))?{let name=value.trim_end_matches('/');ensure!(valid(name),"名称无效");ensure!(!remote.list(active,&pane.dir).await?.iter().any(|entry|entry.name.eq_ignore_ascii_case(name)),"名称已存在");let target=join(active,&pane.dir,name);if rename{remote.change(active,"rename",&join(active,&pane.dir,&initial),&target).await?}else{remote.change(active,if value.ends_with('/')||action=="F7"{"mkdir"}else{"create"},&target,"").await?}refresh=true}},
- "d"|"D"|"F8"=>{if let Some(plan)=remote.confirm_delete(&mut screen,active,pane).await?{refresh=true;for (path,dir,_) in plan.into_iter().rev(){remote.change(active,if dir{"rmdir"}else{"delete"},&path,"").await.with_context(||format!("删除中断 · {path}"))?}notice="删除完成".into()}},
- "y"=>{let selected=pane.selection();if !selected.is_empty(){clip=Some((active,pane.dir.clone(),selected));pane.marked.clear();pane.anchor=None}},"Y"|"X"=>clip=None,
- "p"|"P"|"F5"=>{
+ "/"|"f"|"Ctrl+F"=>if let Some(filter)=dialog(&mut screen,"查找","n 下一个   N 上一个",Some(String::new()))?{pane.query=filter;pane.find(false)},"n"|"N"=>pane.find(action=="N"),
+ "a"|"F7"|"r"|"F6"|"F2"=>{let rename=matches!(action.as_str(),"r"|"F6"|"F2");let initial=if rename{item.filter(|entry|!entry.blocked).context("无可改名条目")?.name}else{String::new()};if let Some(value)=dialog(&mut screen,if rename{"重命名"}else{"新建"},"目录名称以 / 结尾",Some(initial.clone()))?{let name=value.trim_end_matches('/');ensure!(valid(name),"名称无效");ensure!(!remote.list(active,&pane.dir).await?.iter().any(|entry|entry.name.eq_ignore_ascii_case(name)),"名称已存在");let target=join(active,&pane.dir,name);if rename{remote.change(active,"rename",&join(active,&pane.dir,&initial),&target).await?}else{remote.change(active,if value.ends_with('/')||action=="F7"{"mkdir"}else{"create"},&target,"").await?}refresh=true}},
+ "d"|"D"|"F8"|"Delete"=>{if let Some(plan)=remote.confirm_delete(&mut screen,active,pane).await?{refresh=true;for (path,dir,_) in plan.into_iter().rev(){remote.change(active,if dir{"rmdir"}else{"delete"},&path,"").await.with_context(||format!("删除中断 · {path}"))?}notice="删除完成".into()}},
+ "y"|"Ctrl+C"=>{let selected=pane.selection();if !selected.is_empty(){notice=format!("已复制 {} 项，切换面板后按 Ctrl+V 传输",selected.len());clip=Some((active,pane.dir.clone(),selected));pane.marked.clear();pane.anchor=None}},"Y"|"X"=>clip=None,
+ "p"|"P"|"Ctrl+V"|"F5"=>{
  let (side,dir,items)=if action=="F5"{(active,pane.dir.clone(),pane.selection())}else{let copied=clip.clone().context("先按 y 复制")?;ensure!(copied.0!=active,"按 Tab 切换到目标面板");copied};
  let target=if side==active{&*other}else{&*pane};let dest=target.dir.clone();let exists=items.iter().any(|file|target.items.iter().any(|other|file.name.eq_ignore_ascii_case(&other.name)));
  if !exists||dialog(&mut screen,"覆盖确认","合并目录并替换所有同名文件？",None)?.is_some(){refresh=true;let queue=items.into_iter().map(|file|(join(side,&dir,&file.name),dest.clone(),file)).collect();notice=remote.transfer(&mut screen,side,queue,exists).await?}},
  "drop"=>{let paths=std::mem::take(&mut upload);let title=std::mem::replace(&mut upload_title,"上传至 · 不覆盖");if !paths.is_empty()&&let Some(dest)=dialog(&mut screen,title,&format!("{} 项   {}",paths.len(),paths[0].display()),Some(remote_dir.clone()))?{let mut queue=vec![];for source in paths{let meta=fs::symlink_metadata(&source)?;let name=source.file_name().context("文件名无效")?.to_string_lossy().into_owned();queue.push((source.to_string_lossy().into_owned(),join(1,&remote_dir,&dest),Entry{name,dir:meta.is_dir(),size:meta.len(),blocked:meta.is_symlink()}))}refresh=true;notice=remote.transfer(&mut screen,0,queue,false).await?}},
- "?"|"~"=>{dialog(&mut screen,"文件管理   /   按 Esc 返回","hjkl 导航  Enter 标记  Shift+↑↓ 扩选  E 编辑  Shift+单击 标记\ny 复制  Tab 切换  p 粘贴  F5 传至对侧  Ctrl+Alt+C 复制路径\na 新建  r 改名  d 删除  / 查找  s 索引  L 日志  F10 运维",None)?;},_=>{}}
+ "?"|"~"=>{dialog(&mut screen,"文件管理   /   按 Esc 返回","hjkl 导航  Enter 标记  Shift+↑↓ 扩选  E 编辑  Shift+单击 标记\nCtrl+C 复制  Tab 切换  Ctrl+V 粘贴  F5 传至对侧\na 新建  F2 改名  Del 删除  Ctrl+F 查找  s 索引  L 日志  F10 运维",None)?;},_=>{}}
  Ok(())}.await;
         if let Err(error) = result {
             notice = error.to_string()
