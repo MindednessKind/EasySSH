@@ -1,12 +1,16 @@
-# EasySSH 2.5.0 · Rust · Windows x64
+# EasySSH 2.5.1 · Rust · Windows x64
 
 ## 安装
 
-在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-2.5.0-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口。
+在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-2.5.1-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口，也不下载可选工具。
+
+未检测到 Bitwarden CLI 或 Listary 时，可分别勾选「下载安装 Bitwarden CLI」和「下载安装 Listary」。默认均不勾选。点击安装并确认后，向导通过 [WinGet](https://learn.microsoft.com/zh-cn/windows/package-manager/winget/install) 的 winget 源依次安装 `Bitwarden.CLI` 和 `Bopsoft.Listary` 中选中的工具，完成后重新检测。已检测到的工具不会重复安装或升级。安装可能需要管理员确认，第三方工具使用各自的默认安装位置。
+
+缺少 WinGet 时可从 Microsoft Store 安装或更新「应用安装程序」。下载失败时可重试、跳过该工具或返回向导。取消或卸载 EasySSH 不会移除已装好的第三方工具。
 
 - **Windows Terminal** 默认添加 EasySSH 配置文件。重启终端后从下拉菜单打开，也可运行 `wt -p EasySSH`。
 - **Listary** 检测到 Listary、默认用户配置和 wt.exe 后默认添加「EasySSH 上传」。首次使用请先启动一次 Listary，从托盘退出后点「重新检测」。安装完成后重新打开 Listary。修改前会在 Preferences.json 旁保留备份，同一动作只注册一次。
-- **Bitwarden CLI** 显示 PATH 中的 bw.exe 位置。未找到时仍可安装。安装器不会代装第三方工具或读取保险库。
+- **Bitwarden CLI** 显示 PATH 中的 bw.exe 位置。未找到时仍可安装 EasySSH。安装器不会读取保险库。
 
 再次运行安装包可更新原目录和集成选项。要更换安装位置，请先从 Windows「设置 → 应用」卸载 EasySSH。卸载会移除安装器注册且仍指向此目录的入口，保留连接、保险库和备份。已有手动注册的同名 EasySSH 入口在勾选对应集成后会指向新位置，卸载时不会自动恢复旧入口。
 

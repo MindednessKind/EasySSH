@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using System.Threading.Tasks;
 
 sealed class Setup : Form {
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\EasySSH";
@@ -110,6 +111,9 @@ sealed class Setup : Form {
 #if !UNINSTALL
     readonly TextBox path = new TextBox();
     readonly CheckBox wt = new CheckBox(), listary = new CheckBox();
+    readonly CheckBox getBw = new CheckBox(), getListary = new CheckBox();
+    readonly Label hint = new Label();
+    bool busy, hasTerminal, hasListary, hasPreferences;
     readonly Label status = new Label();
     readonly Color ink = Color.FromArgb(25, 45, 66);
     readonly Color accent = Color.FromArgb(0, 106, 103);
@@ -154,28 +158,85 @@ sealed class Setup : Form {
         Place(status, "", 32, 300, 540, 52);
         status.AutoEllipsis = true;
         status.ForeColor = accent;
-        Place(new Label(), "仅保存便携版不会注册任何入口。", 30, 358, 542, 26).ForeColor = Color.DimGray;
-        ButtonAt("保存便携版…", 32, 404, 146, Export);
-        ButtonAt("重新检测", 310, 404, 112, Detect);
+        Place(getBw, "下载安装 Bitwarden CLI", 32, 352, 280, 32);
+        Place(getListary, "下载安装 Listary", 320, 352, 250, 32);
+        getListary.CheckedChanged += delegate { UpdateAction(); };
+        Place(hint, "", 30, 358, 542, 46).ForeColor = Color.DimGray;
+        var portable = ButtonAt("保存便携版…", 32, 404, 146, Export);
+        var refresh = ButtonAt("重新检测", 310, 404, 112, Detect);
         var install = ButtonAt(Installed == null ? "安装" : "更新安装", 432, 404, 140, Install);
         install.BackColor = accent;
         install.ForeColor = Color.White;
         install.FlatAppearance.BorderSize = 0;
         AcceptButton = install;
+        foreach (var button in new[] { portable, refresh, install })
+            button.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+            if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+        };
         Detect(null, null);
     }
     void Detect(object sender, EventArgs args) {
         bool terminal = Find("wt.exe") != null || File.Exists(Path.Combine(Local, @"Microsoft\WindowsApps\wt.exe"));
-        bool found = HasListary();
-        bool configured = File.Exists(Preferences);
-        string bw = Find("bw.exe");
+        ShowTools(terminal, HasListary(), File.Exists(Preferences), Find("bw.exe"));
+        if (sender == null) wt.Checked = (int)ReadSetting("Terminal", 1) == 1;
+    }
+    void ShowTools(bool terminal, bool found, bool configured, string bw) {
+        hasTerminal = terminal;
+        hasListary = found;
+        hasPreferences = configured;
         wt.Text = "Windows Terminal  ·  " + (terminal ? "已检测到，添加 EasySSH 配置文件" : "未检测到，可预先注册入口");
-        wt.Checked = (int)ReadSetting("Terminal", 1) == 1;
-        listary.Text = "Listary  ·  " + (!found ? "未检测到" : !configured ? "请先启动一次，再重新检测" :
-            !terminal ? "上传需要 wt.exe" : "已检测到，添加「EasySSH 上传」动作");
-        listary.Enabled = found && configured && terminal;
-        listary.Checked = (int)ReadSetting("Listary", listary.Enabled ? 1 : 0) == 1;
         status.Text = "Bitwarden CLI  ·  " + (bw ?? "未在 PATH 中找到 bw.exe，仍可使用其他认证方式");
+        if (bw != null) getBw.Checked = false;
+        if (found) getListary.Checked = false;
+        getBw.Visible = bw == null;
+        getListary.Visible = !found;
+        getListary.Left = bw == null ? 320 : 32;
+        bool missing = !found || bw == null;
+        ClientSize = new Size(604, missing ? 540 : 472);
+        hint.Top = missing ? 396 : 358;
+        hint.Text = missing ? "可选工具通过 WinGet 安装，可能需要管理员确认。\n仅保存便携版不会下载工具或注册入口。" : "仅保存便携版不会注册任何入口。";
+        UpdateAction();
+    }
+    void UpdateAction() {
+        listary.Enabled = hasTerminal && ((hasListary && hasPreferences) || getListary.Checked);
+        listary.Text = "Listary  ·  " + (!hasTerminal ? "上传需要 wt.exe" :
+            getListary.Checked ? "安装后添加「EasySSH 上传」动作" :
+            !hasListary ? "未检测到" : !hasPreferences ? "请先启动一次，再重新检测" : "已检测到，添加「EasySSH 上传」动作");
+        listary.Checked = listary.Enabled && (int)ReadSetting("Listary", 1) == 1;
+    }
+    static int RunWinget(string id) {
+        string winget = Path.Combine(Local, @"Microsoft\WindowsApps\winget.exe");
+        if (!File.Exists(winget)) winget = Find("winget.exe");
+        if (winget == null) throw new IOException("未找到 WinGet，请从 Microsoft Store 安装或更新「应用安装程序」。");
+        var start = new ProcessStartInfo(winget, "install --id " + id +
+            " --exact --source winget --silent --no-upgrade --disable-interactivity --accept-package-agreements --accept-source-agreements") {
+            UseShellExecute = false, CreateNoWindow = true
+        };
+        using (var process = Process.Start(start)) {
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+    }
+    Task<bool> InstallTool(string id, Func<bool> detected) {
+        status.Text = "正在通过 WinGet 下载并安装 " + id + "，请留意系统确认窗口…";
+        return Download(detected, () => RunWinget(id), error => MessageBox.Show(this,
+            id + "\n" + error + "\n重试安装此工具？选择「否」可跳过，选择「取消」返回向导。",
+            Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning));
+    }
+    internal static async Task<bool> Download(Func<bool> detected, Func<int> install, Func<string, DialogResult> retry) {
+        while (!detected()) {
+            string error;
+            try {
+                int code = await Task.Run(install);
+                if (detected()) return true;
+                error = code == 0 ? "安装完成但尚未检测到，请重新打开安装程序。" :
+                    "WinGet 返回 0x" + code.ToString("X8") + "，请检查网络或更新「应用安装程序」。";
+            } catch (Exception ex) { error = ex.Message; }
+            var choice = retry(error);
+            if (choice != DialogResult.Yes) return choice == DialogResult.No;
+        }
+        return true;
     }
     void Export(object sender, EventArgs args) {
         using (var dialog = new SaveFileDialog { FileName = "EasySSH.exe", Filter = "Windows 应用程序|*.exe" }) {
@@ -189,11 +250,37 @@ sealed class Setup : Form {
             } catch (Exception ex) { Error(ex); }
         }
     }
-    void Install(object sender, EventArgs args) {
+    async void Install(object sender, EventArgs args) {
         try {
             string dir = path.Text.Trim();
             if (dir.Length < 4 || dir[1] != ':' || dir[2] != '\\' || Path.GetPathRoot(Path.GetFullPath(dir)) == Path.GetFullPath(dir))
                 throw new IOException("请选择本地磁盘中的安装文件夹。");
+            if (getBw.Checked || getListary.Checked) {
+                string names = (getBw.Checked ? "\n• Bitwarden CLI" : "") + (getListary.Checked ? "\n• Listary" : "");
+                if (MessageBox.Show(this, "即将通过 WinGet 下载并安装：" + names +
+                    "\n\n继续表示同意所选软件及 WinGet 源的协议。卸载 EasySSH 会保留这些工具。", Text,
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                bool action = listary.Checked;
+                busy = true;
+                var disabled = new System.Collections.Generic.List<Control>();
+                foreach (Control control in Controls) if (control.Enabled && control != status) {
+                    disabled.Add(control);
+                    control.Enabled = false;
+                }
+                try {
+                    if (getBw.Checked && !await InstallTool("Bitwarden.CLI", () => Find("bw.exe") != null)) return;
+                    if (getListary.Checked && !await InstallTool("Bopsoft.Listary", HasListary)) return;
+                    while (action && HasListary() && !File.Exists(Preferences)) {
+                        if (MessageBox.Show(this, "请启动一次 Listary，从托盘退出后点「重试」。\n点「取消」可跳过上传动作，稍后重新运行安装程序即可添加。",
+                            Text, MessageBoxButtons.RetryCancel) != DialogResult.Retry) { action = false; break; }
+                    }
+                } finally {
+                    busy = false;
+                    foreach (var control in disabled) control.Enabled = true;
+                    Detect(this, EventArgs.Empty);
+                    listary.Checked = listary.Enabled && action;
+                }
+            }
             if (!Ready(listary.Checked || (int)ReadSetting("Listary", 0) == 1)) return;
             var integration = new Integration(Path.GetFullPath(dir), Fragment, Preferences, Key);
             integration.Apply(false, wt.Checked, listary.Checked, Resource("app"), Resource("helper"), Version);
