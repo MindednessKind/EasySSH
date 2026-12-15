@@ -1,6 +1,129 @@
 use super::{ui::*, *};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
+
+pub struct Wait<'a>(pub Option<&'a mut Screen>);
+
+impl Wait<'_> {
+    pub fn progress(&mut self, stage: &str, elapsed: Duration) -> Result<()> {
+        if let Some(screen) = self.0.as_deref_mut() {
+            screen.draw(|frame| {
+                let area = popup(frame, 62, 6, "Bitwarden");
+                frame.render_widget(
+                    format!("  {stage}…  {} 秒", elapsed.as_secs()).cyan(),
+                    row(area, 1),
+                );
+                frame.render_widget("  Esc 取消", row(area, 2));
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn run(
+        &mut self,
+        cmd: &mut std::process::Command,
+        stage: &str,
+        failure: &str,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.run_until(cmd, stage, failure, Duration::from_secs(30))
+    }
+
+    fn run_until(
+        &mut self,
+        cmd: &mut std::process::Command,
+        stage: &str,
+        failure: &str,
+        limit: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        use std::{io::Read, process::Stdio};
+        self.progress(stage, Duration::ZERO)?;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("无法启动 Bitwarden CLI")?;
+        let mut pipe = child.stdout.take().expect("piped stdout");
+        // Drain concurrently: a vault listing can exceed the Windows pipe buffer.
+        let result = (|| -> Result<_> {
+            let reader = std::thread::Builder::new().spawn(move || -> io::Result<_> {
+                let mut bytes = Zeroizing::new(Vec::new());
+                pipe.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?;
+            let start = Instant::now();
+            let mut shown = 0;
+            loop {
+                let elapsed = start.elapsed();
+                ensure!(
+                    elapsed < limit,
+                    "Bitwarden {stage}超时，请检查 CLI 或网络后重试"
+                );
+                if let Some(status) = child.try_wait()? {
+                    ensure!(status.success(), "{failure}");
+                    if reader.is_finished() {
+                        return Ok(reader
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("Bitwarden 输出读取中断"))??);
+                    }
+                }
+                if elapsed.as_secs() != shown {
+                    shown = elapsed.as_secs();
+                    self.progress(stage, elapsed)?;
+                }
+                let tick = Duration::from_millis(40).min(limit - elapsed);
+                if self.0.is_none() {
+                    std::thread::sleep(tick);
+                } else if event::poll(tick)?
+                    && let Event::Key(key) = event::read()?
+                    && key.kind != event::KeyEventKind::Release
+                    && matches!(key_name(key).as_str(), "Esc" | "Ctrl+C")
+                {
+                    bail!("已取消 Bitwarden 操作");
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+}
+
+#[test]
+fn cli_wait_bounds_and_drains_stdout() -> Result<()> {
+    let shell = PathBuf::from(env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut wait = Wait(None);
+    let output = wait.run(
+        std::process::Command::new(&shell).args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Write(('a' * 262144))",
+        ]),
+        "读取测试",
+        "测试失败",
+    )?;
+    assert_eq!(output.len(), 262144);
+    let start = Instant::now();
+    let error = wait
+        .run_until(
+            std::process::Command::new(shell).args([
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Seconds 20",
+            ]),
+            "同步测试",
+            "测试失败",
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("超时"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
 
 const FILE: &str = "bitwarden.local.enc";
 
@@ -72,11 +195,15 @@ fn fingerprint(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 fn status(binary: &Path, profile: Option<&Path>) -> Result<Status> {
-    let result = command(binary, profile)
-        .args(["status", "--nointeraction"])
-        .output()?;
-    ensure!(result.status.success(), "无法读取 Bitwarden 登录状态");
-    Ok(serde_json::from_slice(&result.stdout)?)
+    checked_status(binary, profile, &mut Wait(None))
+}
+fn checked_status(binary: &Path, profile: Option<&Path>, wait: &mut Wait<'_>) -> Result<Status> {
+    let bytes = wait.run(
+        command(binary, profile).args(["status", "--nointeraction"]),
+        "检查登录状态",
+        "无法读取 Bitwarden 登录状态",
+    )?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 impl Credentials {
     pub fn scope(&self) -> String {
@@ -134,12 +261,13 @@ impl Credentials {
         ensure!(result?.success(), "登录失败，请检查服务器、证书和账号验证");
         Ok(())
     }
-    pub fn check(&self, binary: &Path) -> Result<()> {
+    pub fn check(&self, binary: &Path, wait: &mut Wait<'_>) -> Result<()> {
+        wait.progress("校验 bw.exe", Duration::ZERO)?;
         ensure!(
             self.binary == binary && self.digest == fingerprint(binary)?,
             "bw.exe 路径或版本已变化，请在 F2 → B 核对并重新保存"
         );
-        let state = status(binary, self.profile().as_deref())?;
+        let state = checked_status(binary, self.profile().as_deref(), wait)?;
         ensure!(state.logged_in(), "请在 F2 → B 登录 Bitwarden");
         ensure!(
             !self.server.is_empty() && self.server == state.server()?,
@@ -336,7 +464,7 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
                 };
                 let result = (|| -> Result<()> {
                     credentials.login(screen)?;
-                    credentials.check(exe)?;
+                    credentials.check(exe, &mut Wait(Some(screen)))?;
                     let session = if credentials.password.is_empty() {
                         None
                     } else {
@@ -344,6 +472,7 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
                             exe,
                             &credentials.password,
                             credentials.profile().as_deref(),
+                            &mut Wait(Some(screen)),
                         )?)
                     };
                     credentials.store(&folder)?;

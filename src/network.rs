@@ -92,23 +92,26 @@ fn cli_path_search() -> Result<()> {
     assert!(find_bw(&paths).is_none());
     Ok(())
 }
-pub fn unlock_bw(exe: &Path, master: &str, profile: Option<&Path>) -> Result<Zeroizing<String>> {
-    let result = bitwarden::command(exe, profile)
-        .args([
-            "unlock",
-            "--raw",
-            "--nointeraction",
-            "--passwordenv",
-            "EASYSSH_UNLOCK",
-        ])
-        .env_remove("BW_SESSION")
-        .env("EASYSSH_UNLOCK", master)
-        .output()?;
-    let bytes = Zeroizing::new(result.stdout);
-    ensure!(
-        result.status.success(),
-        "解锁失败，请核对 Bitwarden 主密码和 CLI 登录状态"
-    );
+pub fn unlock_bw(
+    exe: &Path,
+    master: &str,
+    profile: Option<&Path>,
+    wait: &mut bitwarden::Wait<'_>,
+) -> Result<Zeroizing<String>> {
+    let bytes = wait.run(
+        bitwarden::command(exe, profile)
+            .args([
+                "unlock",
+                "--raw",
+                "--nointeraction",
+                "--passwordenv",
+                "EASYSSH_UNLOCK",
+            ])
+            .env_remove("BW_SESSION")
+            .env("EASYSSH_UNLOCK", master),
+        "解锁保险库",
+        "解锁失败，请核对 Bitwarden 主密码和 CLI 登录状态",
+    )?;
     let token = std::str::from_utf8(&bytes)?.trim();
     ensure!(!token.is_empty(), "Bitwarden 未返回会话");
     Ok(Zeroizing::new(token.to_owned()))
@@ -125,6 +128,8 @@ pub fn remember_bw(token: &str, scope: &str) -> Result<()> {
 fn bw<T: serde::de::DeserializeOwned>(
     args: &[&str],
     stored: Option<bitwarden::Credentials>,
+    sync: bool,
+    wait: &mut bitwarden::Wait<'_>,
 ) -> Result<T> {
     let exe = bw_path().context("Bitwarden 不可用 · 需要官方 bw.exe")?;
     let scope = stored
@@ -133,7 +138,7 @@ fn bw<T: serde::de::DeserializeOwned>(
         .unwrap_or_default();
     let profile = stored.as_ref().and_then(bitwarden::Credentials::profile);
     if let Some(credentials) = &stored {
-        credentials.check(&exe)?;
+        credentials.check(&exe, wait)?;
     }
     let session = match env::var("BW_SESSION") {
         Ok(token) if stored.is_none() && !token.is_empty() => Zeroizing::new(token),
@@ -151,37 +156,36 @@ fn bw<T: serde::de::DeserializeOwned>(
                 let mut master =
                     if let Some(secret) = stored.and_then(bitwarden::Credentials::master) {
                         secret
+                    } else if let Some(screen) = wait.0.as_deref_mut() {
+                        bw_input(screen, true, "请输入 Bitwarden 主密码以解锁保险库")?.0
                     } else {
                         zeroize::Zeroizing::new(rpassword::prompt_password("Bitwarden 主密码  ")?)
                     };
-                let token = unlock_bw(&exe, &master, profile.as_deref())?;
+                let token = unlock_bw(&exe, &master, profile.as_deref(), wait)?;
                 master.zeroize();
                 remember_bw(&token, &scope)?;
                 token
             }
         }
     };
-    if args.first() == Some(&"list") || NEED_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
-        let sync = bitwarden::command(&exe, profile.as_deref())
-            .args(["sync", "--nointeraction"])
-            .env("BW_SESSION", &*session)
-            .output()?;
-        if sync.status.success() {
-            NEED_SYNC.store(false, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            ensure!(
-                !NEED_SYNC.load(std::sync::atomic::Ordering::Relaxed),
-                "Bitwarden 同步失败，请检查服务器和登录状态；未提交密码"
-            );
-        }
+    if sync || NEED_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
+        wait.run(
+            bitwarden::command(&exe, profile.as_deref())
+                .args(["sync", "--nointeraction"])
+                .env("BW_SESSION", &*session),
+            "同步保险库",
+            "Bitwarden 同步失败，请检查网络和登录状态",
+        )?;
+        NEED_SYNC.store(false, std::sync::atomic::Ordering::Relaxed)
     }
-    let output = bitwarden::command(&exe, profile.as_deref())
-        .args(args)
-        .arg("--nointeraction")
-        .env("BW_SESSION", &*session)
-        .output()?;
-    ensure!(output.status.success(), "Bitwarden 条目读取失败");
-    let bytes = Zeroizing::new(output.stdout);
+    let bytes = wait.run(
+        bitwarden::command(&exe, profile.as_deref())
+            .args(args)
+            .arg("--nointeraction")
+            .env("BW_SESSION", &*session),
+        "读取本地条目",
+        "Bitwarden 条目读取失败，请检查 CLI 登录状态",
+    )?;
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Bitwarden 返回的数据格式无效"))
 }
 #[derive(Deserialize)]
@@ -328,31 +332,82 @@ fn bw_invalid_key_never_selects_another_identity() {
         assert!(key.identity().is_err())
     }
 }
+fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizing<String>, bool)> {
+    let mut value = Zeroizing::new(String::new());
+    let mut caret = Caret::default();
+    loop {
+        let mut hits = vec![];
+        screen.draw(|frame| {
+            let title = if secret {
+                "Bitwarden · 解锁"
+            } else {
+                "Bitwarden · 选择认证条目"
+            };
+            let area = popup(frame, 76, 8, title);
+            frame.render_widget(detail, row(area, 0));
+            let display = if secret {
+                "•".repeat(value.chars().count())
+            } else {
+                value.to_string()
+            };
+            caret.input_line(frame, row(area, 2), &display, HOT);
+            hits = buttons(
+                frame,
+                row(area, area.height.saturating_sub(1)),
+                if secret {
+                    &[("Enter", "解锁"), ("Esc", "取消")]
+                } else {
+                    &[("Enter", "本地搜索"), ("F5", "同步后搜索"), ("Esc", "取消")]
+                },
+            );
+        })?;
+        let Some(event) = caret.input_event()? else {
+            continue;
+        };
+        let action = match event {
+            Event::Key(key) => key_name(key),
+            Event::Mouse(m) if m.kind == Mouse::Down(Button::Left) => {
+                hit(&hits, m.column, m.row).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        match action.as_str() {
+            "Esc" | "Ctrl+C" => bail!("已取消选择"),
+            "Enter" => return Ok((value, false)),
+            "F5" if !secret => return Ok((value, true)),
+            _ => edit(&mut value, &event),
+        }
+    }
+}
 pub fn pick(screen: &mut Screen, host: &mut Host) -> Result<()> {
     ensure!(bw_path().is_some(), "Bitwarden 不可用 · 需要官方 bw.exe");
-    let query = files::dialog(
+    let (query, sync) = bw_input(
         screen,
-        "Bitwarden · 选择认证条目",
+        false,
         if host.protocol == "FTP" {
             "FTP 仅支持 [Login]，留空列出全部"
         } else {
             "按名称搜索，留空列出 [SSH Key] 和 [Login]"
         },
-        Some(String::new()),
-    )?
-    .context("已取消选择")?;
+    )?;
     ensure!(!query.starts_with('-'), "搜索词不能以 - 开头");
     let stored = bitwarden::load(&root())?;
-    screen.clear()?;
-    crossterm::terminal::disable_raw_mode()?;
+    let mut wait = bitwarden::Wait(Some(screen));
     let result = if query.is_empty() {
-        bw(&["list", "items"], stored)
+        bw(&["list", "items"], stored, sync, &mut wait)
     } else {
-        bw(&["list", "items", "--search", &query], stored)
+        bw(
+            &["list", "items", "--search", &query],
+            stored,
+            sync,
+            &mut wait,
+        )
     };
-    crossterm::terminal::enable_raw_mode()?;
-    screen.clear()?;
     let mut entries = selectable(result?, &host.protocol);
+    ensure!(
+        !entries.is_empty(),
+        "未找到匹配条目，可在搜索框按 F5 同步后搜索"
+    );
     let names = entries.iter().map(BwItem::label).collect::<Vec<_>>();
     let labels = names.iter().map(String::as_str).collect::<Vec<_>>();
     let index = files::choose(screen, "Bitwarden · Enter 绑定 / Esc 取消", &labels)?
@@ -405,8 +460,13 @@ pub fn password(host: &Host, _vault: &crate::vault::Vault) -> Result<String> {
         if let Some(secret) = cached_bw_password(&cache_key) {
             return Ok(secret);
         }
-        let value: serde_json::Value = bw(&["get", "item", &host.item], stored)
-            .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
+        let value: serde_json::Value = bw(
+            &["get", "item", &host.item],
+            stored,
+            false,
+            &mut bitwarden::Wait(None),
+        )
+        .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
         ensure!(
             value["id"] == host.item && value["type"] == 1,
             "Bitwarden 返回了错误条目或类型，请按 E → F2 重选"
