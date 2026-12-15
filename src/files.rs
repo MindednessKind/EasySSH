@@ -521,7 +521,7 @@ async fn browse(
  "Tab"|"["|"]"=>active=1-active,"j"|"Down"=>pane.jump(pane.pos+1),"k"|"Up"=>pane.jump(pane.pos.saturating_sub(1)),"Ctrl+U"|"PageUp"=>pane.jump(pane.pos.saturating_sub(page)),"Ctrl+D"|"PageDown"=>pane.jump(pane.pos+page),"gg"|"Home"=>pane.jump(0),"g"=>{prefix=true;notice="g … 再按 g 到首项".into()},"G"|"End"=>pane.jump(pane.items.len()),
  "F10"=>ops::view(&mut screen,Some(session.context("需要 SSH")?),host,vec![]).await?,
  "Enter"=>pane.toggle(),
- "e"|"E"=>{let file=item.context("请选择文件")?;ensure!(!file.dir&&!file.blocked,"请选择普通文件");let path=join(active,&pane.dir,&file.name);let original=remote.text(active,&path).await?;if let Some(content)=editor::run(&mut screen,&path,&original)?{remote.save_text(active,&path,&original,&content).await?;notice="文件已保存".into();refresh=true}},
+ "e"|"E"=>{let file=item.context("请选择文件")?;ensure!(!file.dir&&!file.blocked,"请选择普通文件");let path=join(active,&pane.dir,&file.name);let original=remote.text(active,&path).await?;if let Some(message)=editor::run(&mut screen,&path,&original,async |content: &str| remote.save_text(active,&path,&original,content).await).await?{notice=message;refresh=true}},
  "L"|"l"|"Right"=>if let Some(item)=item&&!item.blocked{if item.dir{pane.load(&mut remote,active,join(active,&pane.dir,&item.name)).await?}else if action=="L"||is_log(&item.name){let paths=pane.selection().into_iter().filter(|entry|!entry.dir&&!entry.blocked).map(|entry|join(active,&pane.dir,&entry.name)).collect::<Vec<_>>();ensure!(!paths.is_empty()&&paths.len()<=12,"请选择 1–12 个日志文件");ops::view(&mut screen,if active==0{None}else{Some(session.context("远程日志需要 SSH")?)},host,paths).await?}},
  "h"|"Left"|"Backspace"=>pane.load(&mut remote,active,parent(active,&pane.dir)).await?,
  "Space"=>{pane.toggle();pane.jump(pane.pos+1)},"v" if !pane.items.is_empty()=>{pane.anchor=if pane.anchor.is_some(){None}else{Some(pane.pos)};pane.jump(pane.pos)},"Ctrl+A"=>pane.marked=(0..pane.items.len()).collect(),"Ctrl+R"=>pane.marked=(0..pane.items.len()).filter(|index|!pane.marked.contains(index)).collect(),"Esc"=>{pane.anchor=None;pane.marked.clear();pane.query.clear()},
@@ -533,8 +533,8 @@ async fn browse(
  "p"|"P"|"F5"=>{
  let (side,dir,items)=if action=="F5"{(active,pane.dir.clone(),pane.selection())}else{let copied=clip.clone().context("先按 y 复制")?;ensure!(copied.0!=active,"按 Tab 切换到目标面板");copied};
  let target=if side==active{&*other}else{&*pane};let dest=target.dir.clone();let exists=items.iter().any(|file|target.items.iter().any(|other|file.name.eq_ignore_ascii_case(&other.name)));
- if !exists||dialog(&mut screen,"覆盖确认","合并目录并替换所有同名文件？",None)?.is_some(){refresh=true;let queue=items.into_iter().map(|file|(join(side,&dir,&file.name),dest.clone(),file)).collect();remote.transfer(&mut screen,side,queue,exists).await?;notice="传输完成".into()}},
- "drop"=>{let paths=std::mem::take(&mut upload);let title=std::mem::replace(&mut upload_title,"上传至 · 不覆盖");if !paths.is_empty()&&let Some(dest)=dialog(&mut screen,title,&format!("{} 项   {}",paths.len(),paths[0].display()),Some(remote_dir.clone()))?{let mut queue=vec![];for source in paths{let meta=fs::symlink_metadata(&source)?;let name=source.file_name().context("文件名无效")?.to_string_lossy().into_owned();queue.push((source.to_string_lossy().into_owned(),join(1,&remote_dir,&dest),Entry{name,dir:meta.is_dir(),size:meta.len(),blocked:meta.is_symlink()}))}refresh=true;remote.transfer(&mut screen,0,queue,false).await?;notice="上传完成".into()}},
+ if !exists||dialog(&mut screen,"覆盖确认","合并目录并替换所有同名文件？",None)?.is_some(){refresh=true;let queue=items.into_iter().map(|file|(join(side,&dir,&file.name),dest.clone(),file)).collect();notice=remote.transfer(&mut screen,side,queue,exists).await?}},
+ "drop"=>{let paths=std::mem::take(&mut upload);let title=std::mem::replace(&mut upload_title,"上传至 · 不覆盖");if !paths.is_empty()&&let Some(dest)=dialog(&mut screen,title,&format!("{} 项   {}",paths.len(),paths[0].display()),Some(remote_dir.clone()))?{let mut queue=vec![];for source in paths{let meta=fs::symlink_metadata(&source)?;let name=source.file_name().context("文件名无效")?.to_string_lossy().into_owned();queue.push((source.to_string_lossy().into_owned(),join(1,&remote_dir,&dest),Entry{name,dir:meta.is_dir(),size:meta.len(),blocked:meta.is_symlink()}))}refresh=true;notice=remote.transfer(&mut screen,0,queue,false).await?}},
  "?"|"~"=>{dialog(&mut screen,"文件管理   /   按 Esc 返回","hjkl 导航  Enter 标记  Shift+↑↓ 扩选  E 编辑  Shift+单击 标记\ny 复制  Tab 切换  p 粘贴  F5 传至对侧  Ctrl+Alt+C 复制路径\na 新建  r 改名  d 删除  / 查找  s 索引  L 日志  F10 运维",None)?;},_=>{}}
  Ok(())}.await;
         if let Err(error) = result {
@@ -542,7 +542,9 @@ async fn browse(
         }
         if refresh {
             for (side, pane) in panes.iter_mut().enumerate() {
-                pane.load(&mut remote, side, pane.dir.clone()).await?;
+                if let Err(error) = pane.load(&mut remote, side, pane.dir.clone()).await {
+                    bail!("{notice} · 刷新失败：{error}");
+                }
             }
         }
     }
@@ -785,13 +787,60 @@ pub fn dropped(text: &str) -> Vec<PathBuf> {
     }
     result
 }
+fn idle_limit() -> Duration {
+    Duration::from_secs(
+        env::var("EASYSSH_TRANSFER_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(30) as u64,
+    )
+}
+
+async fn bounded<T>(op: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(idle_limit(), op)
+        .await
+        .context("文件操作超时")?
+}
+
+async fn transfer_io<T>(
+    op: impl Future<Output = io::Result<T>>,
+    limit: Duration,
+    mut cancel: impl FnMut() -> Result<bool>,
+) -> Result<T> {
+    tokio::pin!(op);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    loop {
+        if cancel()? {
+            bail!("已取消");
+        }
+        tokio::select! {
+            result = &mut op => return Ok(result?),
+            _ = &mut deadline => bail!("传输超时"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+fn cancelled() -> Result<bool> {
+    Ok(event::poll(Duration::ZERO)?
+        && matches!(event::read()?, Event::Key(key) if key.code == Key::Esc && key.kind != event::KeyEventKind::Release))
+}
+
 struct Ftp {
+    pending_reply: bool,
     stream: BufReader<TcpStream>,
     host: Host,
     proxy_secret: String,
 }
 impl Ftp {
     async fn reply(&mut self) -> Result<(u16, String)> {
+        let reply = bounded(self.read_reply()).await?;
+        // A preliminary reply still has a completion reply outstanding.
+        self.pending_reply = reply.0 < 200;
+        Ok(reply)
+    }
+    async fn read_reply(&mut self) -> Result<(u16, String)> {
         let mut line = String::new();
         self.stream.read_line(&mut line).await?;
         let code: u16 = line.get(..3).context("FTP 已断开")?.parse()?;
@@ -807,11 +856,17 @@ impl Ftp {
         Ok((code, line))
     }
     async fn command(&mut self, request: &str) -> Result<(u16, String)> {
+        ensure!(!self.pending_reply, "FTP 响应未完成，请重新连接");
         ensure!(clean(request) == request, "无效 FTP 参数");
-        self.stream
-            .get_mut()
-            .write_all(format!("{request}\r\n").as_bytes())
-            .await?;
+        self.pending_reply = true;
+        tokio::time::timeout(
+            idle_limit(),
+            self.stream
+                .get_mut()
+                .write_all(format!("{request}\r\n").as_bytes()),
+        )
+        .await
+        .context("FTP 命令写入超时")??;
         self.reply().await
     }
     async fn ok(&mut self, request: &str) -> Result<String> {
@@ -838,11 +893,14 @@ impl Ftp {
             ensure!(values.len() == 6, "无效 PASV");
             u16::from_be_bytes([values[4], values[5]])
         };
-        let socket = if self.host.proxy.is_empty() {
-            TcpStream::connect((self.host.host.as_str(), port)).await?
-        } else {
-            network::dial_data(&self.host, &self.proxy_secret, port).await?
-        };
+        let socket = bounded(async {
+            Ok(if self.host.proxy.is_empty() {
+                TcpStream::connect((self.host.host.as_str(), port)).await?
+            } else {
+                network::dial_data(&self.host, &self.proxy_secret, port).await?
+            })
+        })
+        .await?;
         let (code, _) = self.command(command).await?;
         ensure!(matches!(code, 125 | 150), "FTP 数据请求失败 ({code})");
         Ok(socket)
@@ -855,7 +913,9 @@ impl Ftp {
     async fn list(&mut self, dir: &str) -> Result<Vec<Entry>> {
         let mut socket = self.data(&format!("MLSD {dir}")).await?;
         let mut data = String::new();
-        socket.read_to_string(&mut data).await?;
+        tokio::time::timeout(idle_limit(), socket.read_to_string(&mut data))
+            .await
+            .context("FTP 读取目录超时")??;
         self.finish().await?;
         let mut entries = vec![];
         for line in data.lines() {
@@ -901,6 +961,7 @@ pub async fn ftp(
     upload: Vec<PathBuf>,
 ) -> Result<String> {
     let mut ftp = Ftp {
+        pending_reply: true,
         stream: BufReader::new(socket),
         host: host.clone(),
         proxy_secret,
@@ -951,6 +1012,7 @@ pub async fn sftp(
     let channel = client.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
     let files = SftpSession::new(channel.into_stream()).await?;
+    files.set_timeout(idle_limit().as_secs());
     let home = files.canonicalize(".").await?;
     browse(
         host,
@@ -993,7 +1055,9 @@ impl Remote {
             }
         };
         let mut bytes = vec![];
-        reader.take(limit + 1).read_to_end(&mut bytes).await?;
+        tokio::time::timeout(idle_limit(), reader.take(limit + 1).read_to_end(&mut bytes))
+            .await
+            .context("读取文件超时")??;
         if side == 1
             && let Self::Ftp(ftp) = self
         {
@@ -1009,11 +1073,11 @@ impl Remote {
         path: &str,
         original: &str,
         content: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let dir = parent(side, path);
         let token = uuid::Uuid::new_v4();
         let tmp = join(side, &dir, &format!(".easyssh-{token}.tmp"));
-        let backup = join(side, &dir, &format!(".easyssh-{token}.bak"));
+
         let mut writer: Box<dyn AsyncWrite + Unpin> = if side == 0 {
             Box::new(tokio::fs::File::create_new(&tmp).await?)
         } else {
@@ -1046,9 +1110,13 @@ impl Remote {
                 }
             }
         };
-        let result: Result<()> = async {
-            writer.write_all(content.as_bytes()).await?;
-            writer.shutdown().await?;
+        let result: Result<String> = async {
+            bounded(async {
+                writer.write_all(content.as_bytes()).await?;
+                writer.shutdown().await?;
+                Ok(())
+            })
+            .await?;
             drop(writer);
             if side == 1
                 && let Self::Ftp(ftp) = self
@@ -1059,25 +1127,44 @@ impl Remote {
                 self.text(side, path).await? == original,
                 "文件已在外部更改，未覆盖"
             );
-            if side == 0 {
-                return Ok(fs::rename(&tmp, path)?);
-            }
-            self.change(side, "rename", path, &backup).await?;
-            if let Err(error) = self.change(side, "rename", &tmp, path).await {
-                self.change(side, "rename", &backup, path)
-                    .await
-                    .with_context(|| format!("恢复失败，原文件位于 {backup}"))?;
-                return Err(error);
-            }
-            self.change(side, "delete", &backup, "")
-                .await
-                .with_context(|| format!("已保存，备份未删除：{backup}"))
+            let warning = self.install(side, &tmp, path, true).await?;
+            Ok(warning.unwrap_or_else(|| "文件已保存".into()))
         }
         .await;
         if result.is_err() {
             let _ = self.change(side, "delete", &tmp, "").await;
         }
         result
+    }
+    // Once installed, a leftover backup is a warning, not a failed save.
+    async fn install(
+        &mut self,
+        side: usize,
+        tmp: &str,
+        path: &str,
+        replace: bool,
+    ) -> Result<Option<String>> {
+        if side == 0 || !replace {
+            self.change(side, "rename", tmp, path).await?;
+            return Ok(None);
+        }
+        let backup = join(
+            side,
+            &parent(side, path),
+            &format!(".easyssh-{}.bak", uuid::Uuid::new_v4()),
+        );
+        self.change(side, "rename", path, &backup).await?;
+        if let Err(error) = self.change(side, "rename", tmp, path).await {
+            self.change(side, "rename", &backup, path)
+                .await
+                .with_context(|| format!("恢复失败，原文件位于 {backup}"))?;
+            return Err(error);
+        }
+        Ok(self
+            .change(side, "delete", &backup, "")
+            .await
+            .err()
+            .map(|_| format!("已保存，备份未删除：{backup}")))
     }
     async fn delete_plan(&mut self, side: usize, pane: &Pane) -> Result<Vec<(String, bool, u64)>> {
         let roots = pane.selection();
@@ -1284,49 +1371,58 @@ impl Remote {
         let mut sent = 0u64;
         let start = Instant::now();
         let mut previous = None;
-        let mut cancelled = false;
-        loop {
-            let len = reader.read(&mut bytes).await?;
-            if len == 0 {
-                break;
+        let limit = idle_limit();
+        let result: Result<()> = async {
+            loop {
+                let len = transfer_io(reader.read(&mut bytes), limit, cancelled).await?;
+                if len == 0 {
+                    break;
+                }
+                let mut offset = 0;
+                while offset < len {
+                    let written =
+                        transfer_io(writer.write(&bytes[offset..len]), limit, cancelled).await?;
+                    ensure!(written > 0, "写入中断");
+                    offset += written;
+                }
+                sent += len as u64;
+                if previous.is_none_or(|time: Instant| time.elapsed() > Duration::from_millis(100))
+                {
+                    previous = Some(Instant::now());
+                    screen.draw(|frame| {
+                        let area = popup(frame, 62, 6, "传输中 · Esc 取消");
+                        frame.render_widget(format!("  {}", entry.name), row(area, 0));
+                        frame.render_widget(
+                            ratatui::widgets::Gauge::default()
+                                .ratio((sent as f64 / entry.size.max(1) as f64).min(1.))
+                                .gauge_style(HOT),
+                            row(area, 2),
+                        );
+                        frame.render_widget(
+                            format!(
+                                "  {:.1} MB/s",
+                                sent as f64 / start.elapsed().as_secs_f64() / 1048576.
+                            )
+                            .fg(DIM),
+                            row(area, 3),
+                        );
+                    })?;
+                }
             }
-            writer.write_all(&bytes[..len]).await?;
-            sent += len as u64;
-            if previous.is_none_or(|time: Instant| time.elapsed() > Duration::from_millis(100)) {
-                previous = Some(Instant::now());
-                screen.draw(|frame| {
-                    let area = popup(frame, 62, 6, "传输中 · Esc 取消");
-                    frame.render_widget(format!("  {}", entry.name), row(area, 0));
-                    frame.render_widget(
-                        ratatui::widgets::Gauge::default()
-                            .ratio((sent as f64 / entry.size.max(1) as f64).min(1.))
-                            .gauge_style(HOT),
-                        row(area, 2),
-                    );
-                    frame.render_widget(
-                        format!(
-                            "  {:.1} MB/s",
-                            sent as f64 / start.elapsed().as_secs_f64() / 1048576.
-                        )
-                        .fg(DIM),
-                        row(area, 3),
-                    );
-                })?;
-            }
-            if event::poll(Duration::ZERO)?
-                && matches!(event::read()?,Event::Key(key) if key.code==Key::Esc)
-            {
-                cancelled = true;
-                break;
-            }
+            transfer_io(writer.shutdown(), limit, cancelled).await
         }
-        writer.shutdown().await?;
+        .await;
         drop(writer);
         drop(reader);
         if let Self::Ftp(ftp) = self {
-            ftp.finish().await?
+            if result.is_ok() {
+                ftp.finish().await?;
+            } else {
+                // Do not wait another full idle period after cancellation.
+                let _ = tokio::time::timeout(Duration::from_secs(1), ftp.finish()).await;
+            }
         }
-        ensure!(!cancelled, "已取消");
+        result?;
         ensure!(sent == entry.size, "文件大小发生变化");
         Ok(())
     }
@@ -1336,53 +1432,93 @@ impl Remote {
         side: usize,
         mut queue: Vec<(String, String, Entry)>,
         overwrite: bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
+        let mut done = 0usize;
+        let mut warnings = vec![];
         while let Some((source, dest, entry)) = queue.pop() {
-            ensure!(!entry.blocked && valid(&entry.name), "不支持链接或该文件名");
-            let to = 1 - side;
-            let target = join(to, &dest, &entry.name);
-            let other = self
-                .list(to, &dest)
-                .await?
-                .into_iter()
-                .find(|item| item.name.to_lowercase() == entry.name.to_lowercase());
-            if let Some(old) = &other {
-                ensure!(
-                    overwrite && !old.blocked && old.dir == entry.dir && old.name == entry.name,
-                    "目标已存在或类型冲突 · {}",
-                    entry.name
-                )
-            }
-            if entry.dir {
-                if other.is_none() {
-                    self.change(to, "mkdir", &target, "").await?
+            let result: Result<()> = async {
+                ensure!(!entry.blocked && valid(&entry.name), "不支持链接或该文件名");
+                let to = 1 - side;
+                let target = join(to, &dest, &entry.name);
+                let other = self
+                    .list(to, &dest)
+                    .await?
+                    .into_iter()
+                    .find(|item| item.name.to_lowercase() == entry.name.to_lowercase());
+                if let Some(old) = &other {
+                    ensure!(
+                        overwrite && !old.blocked && old.dir == entry.dir && old.name == entry.name,
+                        "目标已存在或类型冲突 · {}",
+                        entry.name
+                    )
                 }
-                for child in self.list(side, &source).await? {
-                    queue.push((join(side, &source, &child.name), target.clone(), child))
+                if entry.dir {
+                    let children = self.list(side, &source).await?;
+                    if other.is_none() {
+                        self.change(to, "mkdir", &target, "").await?
+                    }
+                    for child in children {
+                        queue.push((join(side, &source, &child.name), target.clone(), child))
+                    }
+                    return Ok(());
                 }
-                continue;
-            }
-            let tmp = join(
-                to,
-                &dest,
-                &format!(
-                    ".easyssh-{}-{}.part",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                ),
-            );
-            let result = async {
-                self.copy_file(screen, side, &source, &tmp, &entry).await?;
-                self.change(to, "rename", &tmp, &target).await
+                let tmp = join(
+                    to,
+                    &dest,
+                    &format!(".easyssh-{}.part", uuid::Uuid::new_v4()),
+                );
+                let result = async {
+                    self.copy_file(screen, side, &source, &tmp, &entry).await?;
+                    self.install(to, &tmp, &target, other.is_some()).await
+                }
+                .await;
+                match result {
+                    Ok(warning) => {
+                        done += 1;
+                        warnings.extend(warning);
+                    }
+                    Err(error) => {
+                        let _ = self.change(to, "delete", &tmp, "").await;
+                        return Err(error);
+                    }
+                }
+                Ok(())
             }
             .await;
             if let Err(error) = result {
-                let _ = self.change(to, "delete", &tmp, "").await;
-                return Err(error);
+                let message = format!(
+                    "完成 {done} 个文件 · 待处理 {} 项 · {error} · {}",
+                    queue.len(),
+                    entry.name
+                );
+                if matches!(self, Self::Ftp(ftp) if ftp.pending_reply) {
+                    bail!("{message} · FTP 需重新连接");
+                }
+                if error.to_string() == "已取消"
+                    || dialog(screen, "传输中断 · 重试当前项？", &message, None)?.is_none()
+                {
+                    return Ok(message);
+                }
+                queue.push((source, dest, entry));
             }
         }
-        Ok(())
+        Ok(format!("传输完成 · {done} 个文件 {}", warnings.join(" ")))
     }
+}
+
+#[tokio::test]
+async fn stalled_transfer_can_be_cancelled_or_time_out() {
+    let stalled = std::future::pending::<io::Result<usize>>;
+    let mut polls = 0;
+    let err = transfer_io(stalled(), Duration::from_secs(1), || {
+        polls += 1;
+        Ok(polls > 1)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), "已取消");
+    let err = transfer_io(stalled(), Duration::from_millis(5), || Ok(false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "传输超时");
 }

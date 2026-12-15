@@ -194,9 +194,6 @@ fn fingerprint(path: &Path) -> Result<String> {
     io::copy(&mut fs::File::open(path)?, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
-fn status(binary: &Path, profile: Option<&Path>) -> Result<Status> {
-    checked_status(binary, profile, &mut Wait(None))
-}
 fn checked_status(binary: &Path, profile: Option<&Path>, wait: &mut Wait<'_>) -> Result<Status> {
     let bytes = wait.run(
         command(binary, profile).args(["status", "--nointeraction"]),
@@ -232,17 +229,25 @@ impl Credentials {
         };
         fs::create_dir_all(&path)?;
         let exe = &self.binary;
-        let state = status(exe, Some(&path))?;
+        let mut wait = Wait(Some(screen));
+        let state = checked_status(exe, Some(&path), &mut wait)?;
         if state.logged_in() {
             return Ok(());
         }
         ensure!(state.status == "unauthenticated", "CLI 登录状态异常");
         if state.server()? != self.server {
-            let result = command(exe, Some(&path))
-                .args(["config", "server", &self.server, "--nointeraction"])
-                .output()?;
+            wait.run(
+                command(exe, Some(&path)).args([
+                    "config",
+                    "server",
+                    &self.server,
+                    "--nointeraction",
+                ]),
+                "配置服务器",
+                "无法配置服务器，请检查地址和证书",
+            )?;
             ensure!(
-                result.status.success() && status(exe, Some(&path))?.server()? == self.server,
+                checked_status(exe, Some(&path), &mut wait)?.server()? == self.server,
                 "无法确认服务器配置，请检查地址和证书"
             );
         }
@@ -304,7 +309,10 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
     let saved = folder.join(FILE).try_exists()?;
     let binary = network::bw_path();
     let mut note = String::new();
-    let default = match binary.as_deref().map(|exe| status(exe, None)) {
+    let default = match binary
+        .as_deref()
+        .map(|exe| checked_status(exe, None, &mut Wait(Some(screen))))
+    {
         Some(Ok(state)) => state,
         Some(Err(error)) => {
             note = error.to_string();

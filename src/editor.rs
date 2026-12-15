@@ -62,7 +62,12 @@ fn display(line: &str, scroll: usize, columns: usize) -> String {
     }
     result
 }
-pub fn run(screen: &mut Screen, path: &str, original: &str) -> Result<Option<String>> {
+pub async fn run(
+    screen: &mut Screen,
+    path: &str,
+    original: &str,
+    mut save: impl AsyncFnMut(&str) -> Result<String>,
+) -> Result<Option<String>> {
     let bom = if original.starts_with('\u{feff}') {
         3
     } else {
@@ -145,7 +150,15 @@ pub fn run(screen: &mut Screen, path: &str, original: &str) -> Result<Option<Str
                 .yellow(),
                 status,
             );
-            hits = buttons(frame, foot, &[("Ctrl+S", "保存并返回"), ("Esc", "退出")]);
+            hits = buttons(
+                frame,
+                foot,
+                &[
+                    ("Ctrl+S", "保存并返回"),
+                    ("F6", "另存到本地"),
+                    ("Esc", "退出"),
+                ],
+            );
         })?;
         let Some(event) = caret.input_event()? else {
             continue;
@@ -196,7 +209,32 @@ pub fn run(screen: &mut Screen, path: &str, original: &str) -> Result<Option<Str
                     return Ok(None);
                 }
             }
-            "Ctrl+S" => return Ok(dirty.then(|| format!("{}{text}", &original[..bom]))),
+            "Ctrl+S" | "F6" => {
+                let content = format!("{}{text}", &original[..bom]);
+                let result = if action == "F6" {
+                    let Some(dest) = files::dialog(
+                        screen,
+                        "另存到本地",
+                        "输入本地新文件完整路径，不覆盖已有文件",
+                        Some(String::new()),
+                    )?
+                    else {
+                        continue;
+                    };
+                    fs::File::create_new(&dest)
+                        .and_then(|mut file| file.write_all(content.as_bytes()))
+                        .map(|_| format!("已另存到 {dest}"))
+                        .map_err(anyhow::Error::from)
+                } else if dirty {
+                    save(&content).await
+                } else {
+                    return Ok(None);
+                };
+                match result {
+                    Ok(message) => return Ok(Some(message)),
+                    Err(error) => note = format!("保存失败 · {error}"),
+                }
+            }
             "Left" => pos = previous(&text, pos),
             "Right" => pos = next(&text, pos),
             "Home" => pos = starts[current],

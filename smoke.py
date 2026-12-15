@@ -117,7 +117,12 @@ async def run(root):
             if keys:
                 proc.write(keys)
             await asyncio.sleep(delay)
-            text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', ''.join(output))
+            deadline = asyncio.get_running_loop().time() + 5
+            while True:
+                text = re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]', '', ''.join(output))
+                if expected in text or asyncio.get_running_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(.05)
             assert expected in text, (expected,text.strip()[-300:])
             return text
         try:
@@ -204,11 +209,20 @@ async def run(root):
                 await send('\x1b[20~')
                 await send('E','UTF-8')
                 await send('abc\r')
+                sample.write_bytes(b'EXTERNAL')
+                await send('\x13','保存失败')
+                assert sample.read_bytes()==b'EXTERNAL'
+                sample.write_bytes(b'TEST')
                 await send('\x13','已保存')
                 assert sample.read_bytes()==b'abc\nTEST'
                 await send('\r','◆')
                 await send('\x1b[15~',delay=.65)
                 assert (remote/sample.name).read_bytes()==b'abc\nTEST'
+                (remote/sample.name).write_bytes(b'OLD')
+                await send('\x1b[15~','覆盖确认')
+                await send('y',delay=.8)
+                assert (remote/sample.name).read_bytes()==b'abc\nTEST'
+                assert not list(remote.glob('.easyssh-*'))
                 sample.unlink()
                 await send('\x1b[20~')
                 await send('\tE','UTF-8')

@@ -2,7 +2,7 @@
 
 ## 安装
 
-在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-2.5.1-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口，也不下载可选工具。
+在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-<版本号>-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口，也不下载可选工具。
 
 未检测到 Bitwarden CLI 或 Listary 时，可分别勾选「下载安装 Bitwarden CLI」和「下载安装 Listary」。默认均不勾选。点击安装并确认后，向导通过 [WinGet](https://learn.microsoft.com/zh-cn/windows/package-manager/winget/install) 的 winget 源依次安装 `Bitwarden.CLI` 和 `Bopsoft.Listary` 中选中的工具，完成后重新检测。已检测到的工具不会重复安装或升级。安装可能需要管理员确认，第三方工具使用各自的默认安装位置。
 
@@ -52,7 +52,7 @@ Telnet 默认端口 23，在远程提示符输入登录信息，Ctrl+] 断开。
 
 ## 认证
 
-SSH / SFTP 选择 Bitwarden 后，按 `F2` 搜索。输入名称后按 `Enter` 搜索 CLI 本地保险库，按 `F5` 先联网同步再搜索。留空显示所有可用类型，密钥排在前面。等待时显示当前步骤和耗时，按 `Esc` 可取消，每条 CLI 命令最多等待 30 秒。SSH 拒绝密码后仍需强制同步。已有密码绑定不会自动改成密钥。连接中心按 `E` → `F2` 重选，`Ctrl+S` 后确认保存。
+SSH / SFTP 选择 Bitwarden 后，按 `F2` 搜索。输入名称后按 `Enter` 搜索 CLI 本地保险库，按 `F5` 先联网同步再搜索。留空显示所有可用类型，密钥排在前面。等待时显示当前步骤和耗时，按 `Esc` 可取消，每条非交互式 CLI 命令最多等待 30 秒。交互式登录按官方 CLI 提示操作，不受此限制。SSH 拒绝密码后仍需强制同步。已有密码绑定不会自动改成密钥。连接中心按 `E` → `F2` 重选，`Ctrl+S` 后确认保存。
 
 - `[SSH Key]`（类型 5）：用于仅支持 `publickey` 的服务器。保留连接中的 SSH 用户名，绑定所选公钥的 SHA256 指纹。请在 Bitwarden 桌面端登录对应保险库、解锁、启用 SSH Agent 并授权签名。CLI 负责选择，Windows SSH Agent 负责签名；同一管道可能由 Windows OpenSSH 提供。仅使用指纹匹配的密钥，不会尝试其他密钥或回退密码。EasySSH 不保存私钥。换钥后请重新绑定。
 - `[Login]`（类型 1）：使用登录密码，不会回退到 Agent。用户名不同时会提示选择。仅支持交互式登录时，自动填写识别出的隐藏密码提示；验证码需单独输入。SSH 拒绝密码后清除缓存，不自动重试。FTP 只显示此类型。
@@ -91,9 +91,9 @@ SSH / SFTP 选择 Bitwarden 后，按 `F2` 搜索。输入名称后按 `Enter` �
 
 在列表中选中 SSH、SFTP 或 FTP 后按 F4 打开文件管理。SSH 会话内按 F4 可复用现有连接打开 SFTP，`q` 返回会话。首次正常退出会话时只补录空目录，使用本地工作目录及服务器登录目录。SSH 服务器禁用 SFTP 时不补录远端路径。
 
-`Enter`、`Shift+左键`、右键切换标记；`Shift+↑/↓` 从光标开始连续扩选，反向移动收缩选区并保留原先已标记的项目。`l` 或 `→` 进入目录、打开日志。`Ctrl+Alt+C` 复制所选路径，`Ctrl+Shift+C` 留给 WT。`F5` 将选中项传至另一侧当前目录，同名时确认覆盖。若 WT 拦截 Shift 鼠标事件，请使用右键或 Space。
+`Enter`、`Shift+左键`、右键切换标记；`Shift+↑/↓` 从光标开始连续扩选，反向移动收缩选区并保留原先已标记的项目。`l` 或 `→` 进入目录、打开日志。`Ctrl+Alt+C` 复制所选路径，`Ctrl+Shift+C` 留给 WT。`F5` 将选中项传至另一侧当前目录，同名时确认覆盖。远端替换时先将原文件改名为备份，替换失败时尝试恢复。传输读写时按 `Esc` 取消，默认连续 30 秒无进展即超时，可将环境变量 `EASYSSH_TRANSFER_TIMEOUT` 设为正整数秒。批量传输中断时显示已完成文件数和队列剩余项数（未展开的目录按一项计），连接仍可用时按 `y` 重试当前项。若 WT 拦截 Shift 鼠标事件，请使用右键或 Space。
 
-`E` 编辑光标所在的本地、SFTP 或 FTP 文件，仅支持 1 MiB 以内的 UTF-8 文本。方向键或鼠标定位，`Ctrl+S` 保存并返回，`Esc` 退出，未保存时确认丢弃。保存前重新核对原文，发现外部改动拒绝覆盖。远端通过临时文件和重命名替换，需要目录写入权限；替换可能改变所有者、ACL 等元数据，重要文件先备份。FTP 需支持 SIZE。
+`E` 编辑光标所在的本地、SFTP 或 FTP 文件，仅支持 1 MiB 以内的 UTF-8 文本。方向键或鼠标定位，`Ctrl+S` 保存并返回，`Esc` 退出，未保存时确认丢弃。保存前重新核对原文，发现外部改动拒绝覆盖。保存失败时保留编辑内容和光标，可按 `Ctrl+S` 重试或按 `F6` 另存到本地新文件。远端通过临时文件和重命名替换，需要目录写入权限；替换可能改变所有者、ACL 等元数据，重要文件先备份。FTP 需支持 SIZE。
 
 从资源管理器拖入文件或目录后，先核对来源和目标，再按 Enter 上传，Esc 取消，不自动覆盖。SSH 依次尝试 OSC 7 目录报告、Linux 同会话终端进程的工作目录和常见提示符。tmux、嵌套 shell、权限限制或 SFTP 路径隔离可能导致识别偏差。无法识别时提示核对连接默认目录或登录目录。文件页使用远程面板当前目录。粘贴带盘符的绝对路径也可触发；含空格时请用双引号包裹。
 
