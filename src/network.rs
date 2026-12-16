@@ -37,6 +37,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 pub async fn agent() -> Result<AgentClient<NamedPipeClient>> {
+    ensure!(!LOCAL_ONLY, "本地版不使用 SSH Agent");
     Ok(AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await?)
 }
 fn find_bw(path: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -46,6 +47,9 @@ fn find_bw(path: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 pub fn bw_path() -> Option<PathBuf> {
+    if LOCAL_ONLY {
+        return None;
+    }
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::{Win32::System::Registry::*, core::w};
     if let Some(path) = env::var_os("PATH").as_deref().and_then(find_bw) {
@@ -331,6 +335,10 @@ fn bw_picker_types_and_binding() -> Result<()> {
         bitwarden_fingerprint: fingerprint.clone(),
         ..Default::default()
     };
+    if LOCAL_ONLY {
+        assert!(host.validate().is_err());
+        return Ok(());
+    }
     host.validate()?;
     let loaded: Host = serde_json::from_slice(&serde_json::to_vec(&host)?)?;
     assert!(loaded.bw_key());
@@ -468,8 +476,11 @@ pub fn pick(screen: &mut Screen, host: &mut Host) -> Result<()> {
     );
     Ok(())
 }
-fn password(host: &Host, loading: &Loading) -> Result<String> {
-    if host.auth == "bw" && !host.setup_key && !host.setup_login {
+fn password(host: &Host, loading: &Loading, vault: &vault::Vault) -> Result<String> {
+    if LOCAL_ONLY && host.auth == "local" && !host.setup_key && !host.setup_login {
+        return vault.local_login(&host.item);
+    }
+    if !LOCAL_ONLY && host.auth == "bw" && !host.setup_key && !host.setup_login {
         let stored = bitwarden::load(&root())?;
         let cache_key = format!(
             "{}\n{}",
@@ -500,7 +511,11 @@ fn password(host: &Host, loading: &Loading) -> Result<String> {
         cache_bw_password(&cache_key, secret.to_owned());
         return Ok(secret.to_owned());
     }
-    let secret = loading.prompt(if host.setup_login {
+    let secret = loading.prompt(if LOCAL_ONLY && host.setup_login {
+        "首次登录密码 · 服务器验证成功后，仅保存在本机加密保险库。"
+    } else if LOCAL_ONLY && host.setup_key {
+        "首次登录密码 · 将在本机生成并加密保存 Ed25519 密钥，在远端 .ssh/authorized_keys 添加公钥。"
+    } else if host.setup_login {
         "首次登录密码 · 验证成功后，将此账号和密码保存到 Bitwarden 并同步。按 Esc 取消。"
     } else if host.setup_key {
         if host.auth=="bw" {"首次登录密码 · 验证成功后将 Ed25519 密钥同步到 Bitwarden，并在远端 .ssh/authorized_keys 添加公钥。"}
@@ -781,7 +796,7 @@ pub async fn connect_with_upload(
 ) -> Result<Option<(String, String)>> {
     let mut host = hosts[index].clone();
     let loading = Loading::new(screen, &host);
-    if host.setup_login && !host.item.is_empty() {
+    if !LOCAL_ONLY && host.setup_login && !host.item.is_empty() {
         enrollment::finish_login(hosts, index, vault, &loading, None)?;
         host = hosts[index].clone();
     }
@@ -816,7 +831,7 @@ pub async fn connect_with_upload(
         } else {
             String::new()
         };
-        let secret = Zeroizing::new(password(host, &loading)?);
+        let secret = Zeroizing::new(password(host, &loading, vault)?);
         loading.stage("登录 FTP · 加载目录")?;
         let ftp = files::ftp_login(host, socket, &secret, proxy_password).await?;
         if host.setup_login {
@@ -886,7 +901,7 @@ fn rejected(host: &Host, methods: &russh::MethodSet, partial: bool) -> anyhow::E
     if partial {
         return anyhow::anyhow!("SSH 已接受密码，仍需额外验证：{names}");
     }
-    if host.auth == "bw" && !host.setup_key && !host.setup_login {
+    if !LOCAL_ONLY && host.auth == "bw" && !host.setup_key && !host.setup_login {
         clear_passwords();
         NEED_SYNC.store(true, std::sync::atomic::Ordering::Relaxed);
         anyhow::anyhow!(
@@ -901,10 +916,11 @@ async fn password_login(
     client: &mut Session,
     host: &Host,
     loading: &Loading,
+    vault: &vault::Vault,
 ) -> Result<Option<Zeroizing<String>>> {
     let mut verified = None;
     let mut login_password = || -> Result<String> {
-        let secret = password(host, loading)?;
+        let secret = password(host, loading, vault)?;
         if host.setup_login {
             verified = Some(Zeroizing::new(secret.clone()));
         }
@@ -996,7 +1012,7 @@ async fn password_login(
                             "SSH 请求不支持的交互验证，未自动填入密码"
                         );
                         let answer = loading.prompt(&format!(
-                            "SSH 服务器验证（非 Bitwarden 主密码）· {}  ",
+                            "SSH 服务器验证 · {}  ",
                             text.chars().take(100).collect::<String>()
                         ))?;
                         ensure!(!answer.is_empty(), "已取消验证");
@@ -1029,6 +1045,7 @@ fn only_fill_hidden_login_prompts() {
         );
     }
 }
+#[cfg(not(feature = "local-only"))]
 #[test]
 fn rejected_item_is_invalidated() {
     let host = Host {
@@ -1072,11 +1089,12 @@ async fn login(
     let mut verified = None;
     let authenticated = if host.setup_key
         || host.auth == "password"
-        || (host.auth == "bw" && !host.bw_key())
+        || (LOCAL_ONLY && host.auth == "local" && host.managed_key.is_empty())
+        || (!LOCAL_ONLY && host.auth == "bw" && !host.bw_key())
     {
-        verified = password_login(&mut client, host, loading).await?;
+        verified = password_login(&mut client, host, loading, vault).await?;
         true
-    } else if host.auth == "agent" && !host.managed_key.is_empty() {
+    } else if matches!(host.auth.as_str(), "agent" | "local") && !host.managed_key.is_empty() {
         loading
             .during(
                 "使用已绑定的密钥登录",
@@ -1084,7 +1102,7 @@ async fn login(
             )
             .await?;
         true
-    } else if host.bw_key() {
+    } else if !LOCAL_ONLY && host.bw_key() {
         let mut signer = agent()
             .await
             .context("请启用 Bitwarden 桌面端的 SSH Agent 并解锁保险库")?;

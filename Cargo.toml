@@ -3,6 +3,9 @@ name = "easyssh"
 version = "2.5.2"
 edition = "2024"
 
+[features]
+local-only = []
+
 [dependencies]
 anyhow = "1"
 aes-gcm = "0.10"

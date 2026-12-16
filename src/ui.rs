@@ -272,7 +272,11 @@ pub fn settings(screen: &mut Screen, vault: &mut crate::vault::Vault) -> Result<
             hits.extend(buttons(
                 frame,
                 row(area, area.height.saturating_sub(1)),
-                &[("B", "Bitwarden"), ("Enter", "保存"), ("Esc", "取消")],
+                if crate::LOCAL_ONLY {
+                    &[("Enter", "保存"), ("Esc", "取消")]
+                } else {
+                    &[("B", "Bitwarden"), ("Enter", "保存"), ("Esc", "取消")]
+                },
             ));
         })?;
         let action = match read()? {
@@ -284,7 +288,7 @@ pub fn settings(screen: &mut Screen, vault: &mut crate::vault::Vault) -> Result<
         };
         match action.as_str() {
             "Esc" | "q" => return Ok(()),
-            "b" | "B" => crate::bitwarden::settings(screen)?,
+            "b" | "B" if !crate::LOCAL_ONLY => crate::bitwarden::settings(screen)?,
             "Enter" | "Ctrl+S" => {
                 vault.set_appearance(value)?;
                 apply_appearance(value);
@@ -422,7 +426,7 @@ pub fn card(frame: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
 pub fn banner(frame: &mut Frame, area: Rect, name: &str, detail: &str) {
     frame.render_widget(
         Line::from(vec![
-            "  ◈  EasySSH  ".set_style(HOT),
+            format!("  ◈  {}  ", crate::APP_NAME).set_style(HOT),
             format!("   {name}   ").bold(),
             detail.to_string().fg(DIM),
         ]),

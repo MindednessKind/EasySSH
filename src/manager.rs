@@ -1,6 +1,15 @@
 use super::{ui::*, *};
 const PROTOCOLS: [&str; 4] = ["SSH", "SFTP", "FTP", "Telnet"];
-const AUTH: [&str; 4] = ["agent", "key", "password", "bw"];
+const AUTH: &[&str] = if LOCAL_ONLY {
+    &["local", "key", "password"]
+} else {
+    &["agent", "key", "password", "bw"]
+};
+const FTP_AUTH: &[&str] = if LOCAL_ONLY {
+    &["local", "password"]
+} else {
+    &["password", "bw"]
+};
 fn cycle(value: &mut String, choices: &[&str], back: bool) {
     let index = choices
         .iter()
@@ -10,6 +19,7 @@ fn cycle(value: &mut String, choices: &[&str], back: bool) {
 }
 fn label(value: &str) -> &str {
     match value {
+        "local" => "本地保险库",
         "agent" => "SSH Agent",
         "key" => "本地私钥",
         "password" => "临时密码",
@@ -19,11 +29,64 @@ fn label(value: &str) -> &str {
         other => other,
     }
 }
-fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> {
+fn pick_credential(screen: &mut Screen, host: &mut Host, hosts: &[Host]) -> Result<()> {
+    if !LOCAL_ONLY {
+        return network::pick(screen, host);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<_> = hosts
+        .iter()
+        .filter(|entry| {
+            entry.auth == "local"
+                && !entry.setup_key
+                && !entry.setup_login
+                && ((!entry.managed_key.is_empty() && host.protocol != "FTP")
+                    || !entry.item.is_empty())
+                && seen.insert((&entry.managed_key, &entry.item))
+        })
+        .collect();
+    ensure!(
+        !candidates.is_empty(),
+        "暂无本地凭据，请选择「创建新凭据」并完成首次登录"
+    );
+    let names = candidates
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}   {}   {}",
+                if entry.item.is_empty() {
+                    "SSH 密钥"
+                } else {
+                    "账号密码"
+                },
+                clean(&entry.name),
+                clean(&entry.target())
+            )
+        })
+        .collect::<Vec<_>>();
+    let index = files::choose(
+        screen,
+        "使用已有本地凭据",
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?
+    .context("已取消选择")?;
+    let chosen = candidates[index];
+    if host.user.is_empty() {
+        host.user = chosen.user.clone();
+    }
+    host.item = chosen.item.clone();
+    host.managed_key = chosen.managed_key.clone();
+    host.key = chosen.key.clone();
+    host.extra
+        .insert("LocalLabel".into(), names[index].clone().into());
+    Ok(())
+}
+
+fn form(screen: &mut Screen, mut host: Host, new: bool, hosts: &[Host]) -> Result<Option<Host>> {
     let mut automatic = new || host.setup_key || host.setup_login;
     let mut create_login = host.setup_login;
     let original_key = host.key.clone();
-    let has_bw = network::bw_path().is_some();
+    let has_bw = !LOCAL_ONLY && network::bw_path().is_some();
     let mut focus = 0usize;
     let mut last_focus = 0;
     let mut note = String::new();
@@ -35,14 +98,15 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
             last_focus = focus;
         }
         let supports_setup = matches!(host.protocol.as_str(), "SSH" | "SFTP")
-            && matches!(host.auth.as_str(), "agent" | "bw");
-        let bitwarden = host.auth == "bw" && host.protocol != "Telnet";
-        host.setup_login = bitwarden && automatic && (create_login || host.protocol == "FTP");
+            && matches!(host.auth.as_str(), "agent" | "bw" | "local");
+        let credential_mode =
+            matches!(host.auth.as_str(), "bw" | "local") && host.protocol != "Telnet";
+        host.setup_login = credential_mode && automatic && (create_login || host.protocol == "FTP");
         host.setup_key = supports_setup && automatic && !host.setup_login;
         let mut fields = vec!["名称", "协议", "主机", "端口"];
         if host.protocol != "Telnet" {
             fields.extend(["用户名", "认证"]);
-            if bitwarden {
+            if credential_mode {
                 fields.push("凭据来源");
                 if automatic && supports_setup {
                     fields.push("凭据类型");
@@ -54,7 +118,7 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                 _ if host.setup_key || host.setup_login => {}
                 "agent" => fields.push("密钥指纹"),
                 "key" => fields.push("私钥路径"),
-                "bw" => fields.push("认证条目"),
+                "bw" | "local" => fields.push("认证条目"),
                 _ => {}
             }
             fields.extend(["本地目录", "远程目录"])
@@ -100,7 +164,13 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                         "‹ 使用已有凭据 ›".into()
                     }
                 } else if field == "凭据类型" {
-                    if create_login {
+                    if LOCAL_ONLY {
+                        if create_login {
+                            "‹ 账号密码 · 本地加密保存 ›".into()
+                        } else {
+                            "‹ SSH 密钥 · 本机生成并加密 ›".into()
+                        }
+                    } else if create_login {
                         "‹ 账号密码 · 验证成功后同步 ›".into()
                     } else {
                         "‹ SSH 密钥 · 自动生成并同步 ›".into()
@@ -124,6 +194,20 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                             label(value)
                         }
                     )
+                } else if field == "认证条目" && LOCAL_ONLY {
+                    host.extra
+                        .get("LocalLabel")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if !host.managed_key.is_empty() {
+                                format!("SSH 密钥 · {}", host.key)
+                            } else if !host.item.is_empty() {
+                                "已保存账号密码 · Enter 重选".into()
+                            } else {
+                                "Enter 选择本地凭据".into()
+                            }
+                        })
                 } else if field == "认证条目" {
                     let saved = host
                         .extra
@@ -191,17 +275,24 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                     if note.is_empty() && new && fields[focus] == "名称" {
                         "留空使用主机地址 · Tab 切换 · Ctrl+S 保存"
                     } else if note.is_empty()
-                        && bitwarden
+                        && credential_mode
                         && matches!(fields[focus], "认证" | "凭据来源" | "凭据类型" | "认证条目")
                     {
-                        if !automatic {
+                        if LOCAL_ONLY {
+                            if automatic {
+                                "验证成功后加密保存到本机 · 左右键切换选项"
+                            } else {
+                                "F2 选择本地凭据 · Ctrl+S 保存"
+                            }
+                        } else if !automatic {
                             "F2 同步并选择已有凭据 · Ctrl+S 保存"
                         } else if host.setup_login {
                             "首次登录验证成功后，将账号密码保存到 Bitwarden"
                         } else {
                             "首次密码登录后生成 SSH 密钥并同步到 Bitwarden"
                         }
-                    } else if note.is_empty() && !has_bw && fields[focus] == "认证" {
+                    } else if note.is_empty() && !LOCAL_ONLY && !has_bw && fields[focus] == "认证"
+                    {
                         "Bitwarden 不可用 · 需要官方 bw.exe"
                     } else if note.is_empty() {
                         "Tab 切换   ← → 移动或选择   Ctrl+A 全选   F2 搜索条目"
@@ -289,7 +380,7 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
         match action.as_str() {
             "Esc" | "Ctrl+C" => return Ok(None),
             "Enter" | "Left" | "Right" | "Space" if field == "认证条目" => {
-                if let Err(error) = network::pick(screen, &mut host) {
+                if let Err(error) = pick_credential(screen, &mut host, hosts) {
                     note = error.to_string()
                 }
             }
@@ -330,15 +421,18 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                 }
                 return Ok(Some(host));
             }
-            "F2" if host.auth == "bw" => match network::pick(screen, &mut host) {
+            "F2" if credential_mode => match pick_credential(screen, &mut host, hosts) {
                 Ok(()) => automatic = false,
                 Err(error) => note = error.to_string(),
             },
             "Left" | "Right" | "Space" if field == "凭据类型" => {
                 create_login = !create_login;
                 host.item.clear();
+                host.key.clear();
+                host.managed_key.clear();
                 host.bitwarden_fingerprint.clear();
                 host.extra.remove("BitwardenLabel");
+                host.extra.remove("LocalLabel");
             }
             "Left" | "Right" | "Space" if matches!(field, "首次登录" | "凭据来源") => {
                 automatic = !automatic;
@@ -348,6 +442,7 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                     host.item.clear();
                     host.bitwarden_fingerprint.clear();
                     host.extra.remove("BitwardenLabel");
+                    host.extra.remove("LocalLabel");
                 }
             }
             "Left" | "Right" | "Space"
@@ -364,28 +459,40 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                         }
                         .into();
                         if host.protocol == "FTP" {
-                            if !AUTH[2..].contains(&host.auth.as_str())
+                            if LOCAL_ONLY {
+                                if host.auth != "password" {
+                                    host.auth = "local".into();
+                                    host.managed_key.clear();
+                                    host.key.clear();
+                                    automatic = host.item.is_empty();
+                                    if automatic {
+                                        host.extra.remove("LocalLabel");
+                                    }
+                                }
+                            } else if !FTP_AUTH.contains(&host.auth.as_str())
                                 || host.bw_key()
                                 || host.item.is_empty()
                             {
                                 host.auth = "password".into();
                             }
-                            automatic = false;
+                            if !LOCAL_ONLY {
+                                automatic = false;
+                            }
                         }
                     }
                     "认证" => {
                         let choices = if host.protocol == "FTP" {
-                            &AUTH[2..]
+                            FTP_AUTH
                         } else {
-                            &AUTH[..]
+                            AUTH
                         };
                         cycle(&mut host.auth, choices, back);
                         if host.auth == "bw" && !has_bw {
                             cycle(&mut host.auth, choices, back);
                             note = "Bitwarden 不可用 · 需要官方 bw.exe".into();
                         }
-                        if host.auth == "bw" {
-                            automatic = new;
+                        if matches!(host.auth.as_str(), "bw" | "local") {
+                            automatic = new || LOCAL_ONLY;
                             create_login = false;
                         }
                         host.key.clear();
@@ -393,6 +500,7 @@ fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> 
                         host.item.clear();
                         host.bitwarden_fingerprint.clear();
                         host.extra.remove("BitwardenLabel");
+                        host.extra.remove("LocalLabel");
                     }
                     "代理" => cycle(&mut host.proxy, &["", "SOCKS5", "HTTP CONNECT"], back),
                     "代理认证" => {
@@ -591,7 +699,18 @@ pub async fn run(
                 let inner = card(frame, side, "连接详情", false);
                 if let Some(index) = current {
                     let host = &hosts[index];
-                    let auth = if host.setup_login {
+                    let auth = if host.auth == "local" {
+                        if host.setup_login {
+                            "新建本地账号密码"
+                        } else if host.setup_key {
+                            "新建本地 SSH 密钥"
+                        } else if !host.item.is_empty() {
+                            "本地账号密码"
+                        } else {
+                            "本地 SSH 密钥"
+                        }
+                        .to_owned()
+                    } else if host.setup_login {
                         "新建账号密码 · Bitwarden".into()
                     } else if host.setup_key {
                         format!("首次生成 · {}", label(&host.auth))
@@ -833,10 +952,10 @@ pub async fn run(
                     .unwrap_or_else(|| Host {
                         protocol: "SSH".into(),
                         port: "22".into(),
-                        auth: "agent".into(),
+                        auth: if LOCAL_ONLY { "local" } else { "agent" }.into(),
                         ..Default::default()
                     });
-                if let Some(mut updated) = form(&mut screen, host, index.is_none())? {
+                if let Some(mut updated) = form(&mut screen, host, index.is_none(), &hosts)? {
                     sshconfig::pin(&mut updated);
                     vault.stage_proxy(&mut updated);
                     selected = Some(index.unwrap_or(hosts.len()));

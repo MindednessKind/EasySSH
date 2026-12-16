@@ -6,6 +6,9 @@ from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
 logging.disable(logging.CRITICAL)
+local_build='--local' in sys.argv
+if local_build:
+    sys.argv.remove('--local')
 commands = []
 attempts = []
 
@@ -91,28 +94,36 @@ async def run(root):
     tel = await asyncio.start_server(telnet, '127.0.0.1', 0)
     failures = []
     for protocol, port in [('direct',ssh.get_port()),('interactive',ssh.get_port()),('SSH',ssh.get_port()), ('SFTP',ssh.get_port()),
-                           ('FTP',ftp.socket.getsockname()[1]), ('Telnet',tel.sockets[0].getsockname()[1]),('enroll',ssh.get_port()),('bw-enroll',ssh.get_port()),('bw-login',ssh.get_port()),('bw-ftp',ftp.socket.getsockname()[1])]:
+                           ('FTP',ftp.socket.getsockname()[1]), ('Telnet',tel.sockets[0].getsockname()[1]),('enroll',ssh.get_port()),('bw-enroll',ssh.get_port()),('bw-login',ssh.get_port()),('bw-ftp',ftp.socket.getsockname()[1]),
+                           ('local-login',ssh.get_port()),('local-ftp',ftp.socket.getsockname()[1])]:
+        if (local_build and protocol.startswith('bw-')) or (not local_build and protocol.startswith('local-')):
+            continue
         if sys.argv[1:] and protocol not in sys.argv[1:]:
             continue
-        config=root/protocol/'EasySSH'
+        config=root/protocol/('EasySSH Local' if local_build else 'EasySSH')
         config.mkdir(parents=True)
         local=config.parent/'files'
         local.mkdir()
         host = dict(Name='演示', Host='127.0.0.1', User='demo', Port=str(port), Protocol=protocol,
-                    Auth='password' if protocol=='FTP' else 'agent', Local=str(local), Favorite=True)
+                    Auth='password' if local_build or protocol=='FTP' else 'agent', Local=str(local), Favorite=True)
         if protocol in ('direct','interactive'):
             host.update(Protocol='SSH', User=protocol, Auth='password')
         if protocol=='SSH':
             (config.parent/'ssh_config').write_text(f'Host imported-demo\n HostName 127.0.0.1\n User demo\n Port {port}\n')
-        elif protocol not in ('enroll','bw-enroll','bw-login','bw-ftp'):
+        elif protocol not in ('enroll','bw-enroll','bw-login','bw-ftp','local-login','local-ftp'):
             (config/'connections.json').write_text(json.dumps([host]))
-        executable = str(Path('target/release/easyssh.exe').resolve())
+        executable = str(Path('target/release/EasySSH-Local.exe' if local_build else 'target/release/easyssh.exe').resolve())
         action = config.parent/'action file.txt'
         if protocol=='SFTP':
             action.write_bytes(b'LISTARY')
             executable = [executable, 'action-upload', str(action)]
         child_env=dict(os.environ, EASYSSH_NO_AGENT='1', APPDATA=str(config.parent),
                        EASYSSH_SSH_CONFIG=str(config.parent/'ssh_config'))
+        if local_build:
+            child_env['LOCALAPPDATA']=str(config.parent)
+            child_env.pop('EASYSSH_NO_AGENT',None)
+            child_env['PATH']=str(config.parent)+os.pathsep+os.environ['PATH']
+            (config.parent/'bw.exe').write_bytes(b'unusable fixture')
         if protocol.startswith('bw-'):
             compiler=Path(os.environ['SystemRoot'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
             subprocess.run([compiler,'/nologo','/r:System.Web.Extensions.dll',
@@ -157,8 +168,43 @@ async def run(root):
                 await send(' ','折线')
                 await send('j ','开启')
                 await send('\r','连接中心')
+            if protocol.startswith('local-'):
+                assert 'EasySSH Local' in initial and 'Bitwarden' not in initial
+                ftp_case=protocol=='local-ftp'
+                await send('n','本地保险库')
+                if ftp_case:
+                    await send(f'LocalFTP\t\x1b[C\x1b[C\t127.0.0.1\t\x01{port}\tdemo')
+                else:
+                    await send(f'Local\t\t127.0.0.1\t\x01{port}\tdirect\t\t\t ')
+                await send('\x13','连接中心')
+                await send('\r','连接确认')
+                await send('y\r','首次登录密码')
+                secret='localtest' if ftp_case else 'fixture-only'
+                success='远程' if ftp_case else 'READY'
+                leave='q' if ftp_case else 'exit\r'
+                await send(secret+'\r',success,1)
+                await send(leave,'连接中心')
+                await send('q')
+                assert not proc.isalive()
+                assert secret.encode() not in (config/'vault.local.enc').read_bytes()
+                proc=winpty.PtyProcess.spawn(executable,cwd=str(local),env=child_env,dimensions=(26,110))
+                output=[]
+                threading.Thread(target=collect,args=(proc,output),daemon=True).start()
+                await send('','连接中心',.8)
+                if ftp_case:
+                    await send('\r','明文传输')
+                await send('y\r' if ftp_case else '\r',success,1)
+                await send(leave,'连接中心')
+                await send('n','本地保险库')
+                await send('\x1bOQ','使用已有本地凭据')
+                await send('\r','使用已有凭据')
+                await send('\x1b','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol,'PASS')
+                continue
             if protocol=='bw-ftp':
-                await send('n','首次登录')
+                await send('n','本地保险库' if local_build else '首次登录')
                 await send('VaultFTP\t\x1b[C\x1b[C','FTP')
                 await send(f'\t127.0.0.1\t\x01{port}\tdemo\t\x1b[D','创建新凭据')
                 await send('\x13','连接中心')
@@ -174,7 +220,7 @@ async def run(root):
                 print(protocol,'PASS')
                 continue
             if protocol=='bw-login':
-                await send('n','首次登录')
+                await send('n','本地保险库' if local_build else '首次登录')
                 await send(f'BWlogin\t\t127.0.0.1\t\x01{port}\tdirect\t\x1b[D','创建新凭据')
                 await send('\t\t ','账号密码')
                 await send('\x13','连接中心')
@@ -199,7 +245,7 @@ async def run(root):
                 print(protocol,'PASS')
                 continue
             if protocol=='bw-enroll':
-                await send('n','首次登录')
+                await send('n','本地保险库' if local_build else '首次登录')
                 await send(f'BW\t\t127.0.0.1\t\x01{port}\tenroll\t\x1b[D','自动生成并同步')
                 await send('\x13','连接中心')
                 auth_file=LocalSSH.authorized
@@ -220,7 +266,7 @@ async def run(root):
                 print(protocol,'PASS')
                 continue
             if protocol=='enroll':
-                await send('n','首次登录')
+                await send('n','本地保险库' if local_build else '首次登录')
                 await send(f'New\t\t127.0.0.1\t\x01{port}\tenroll\x13','连接中心',.9)
                 auth_file=LocalSSH.authorized
                 auth_file.parent.mkdir()

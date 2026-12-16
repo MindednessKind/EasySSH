@@ -33,7 +33,7 @@ impl Loading {
             return Ok(());
         };
         screen.draw(|frame| {
-            let area = popup(frame, 68, 10, "EasySSH   正在连接");
+            let area = popup(frame, 68, 10, &format!("{APP_NAME}   正在连接"));
             frame.render_widget(
                 Paragraph::new(self.name.as_str()).centered().bold(),
                 row(area, 1),

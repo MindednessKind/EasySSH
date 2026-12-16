@@ -1,3 +1,14 @@
+const LOCAL_ONLY: bool = cfg!(feature = "local-only");
+const APP_NAME: &str = if LOCAL_ONLY {
+    "EasySSH Local"
+} else {
+    "EasySSH"
+};
+const PROFILE_GUID: &str = if LOCAL_ONLY {
+    "{4ab93d18-dda4-456a-9b70-289c05fc5ae3}"
+} else {
+    "{4093330b-71f2-4d63-920a-941f781d384d}"
+};
 mod bitwarden;
 mod editor;
 mod files;
@@ -159,6 +170,10 @@ impl Host {
                 )
             }
         }
+        ensure!(
+            !LOCAL_ONLY || !matches!(self.auth.as_str(), "bw" | "agent"),
+            "本地版请重新选择本地凭据、私钥或临时密码"
+        );
         if self.protocol == "Telnet" {
             return Ok(());
         }
@@ -167,6 +182,33 @@ impl Host {
                 && !self.user.trim().is_empty(),
             "请检查协议和用户名"
         );
+        if LOCAL_ONLY && self.auth == "local" {
+            ensure!(!(self.setup_key && self.setup_login), "凭据类型冲突");
+            if self.setup_login {
+                ensure!(
+                    self.item.is_empty() && self.managed_key.is_empty(),
+                    "新凭据不能包含已有凭据编号"
+                );
+            } else if self.setup_key || !self.managed_key.is_empty() {
+                ensure!(
+                    self.protocol != "FTP" && self.item.is_empty(),
+                    "FTP 仅支持账号密码"
+                );
+                if !self.managed_key.is_empty() {
+                    ensure!(
+                        uuid::Uuid::parse_str(&self.managed_key).is_ok()
+                            && network::valid_fingerprint(&self.key),
+                        "本地密钥引用无效"
+                    );
+                }
+            } else {
+                ensure!(
+                    uuid::Uuid::parse_str(&self.item).is_ok(),
+                    "请按 F2 选择已有本地凭据"
+                );
+            }
+            return Ok(());
+        }
         ensure!(
             matches!(self.auth.as_str(), "password" | "bw")
                 || self.protocol != "FTP" && matches!(self.auth.as_str(), "key" | "agent"),
@@ -225,7 +267,12 @@ impl Host {
     }
 }
 fn root() -> PathBuf {
-    PathBuf::from(env::var_os("APPDATA").expect("APPDATA")).join("EasySSH")
+    let base = if LOCAL_ONLY {
+        "LOCALAPPDATA"
+    } else {
+        "APPDATA"
+    };
+    PathBuf::from(env::var_os(base).expect("用户数据目录不可用")).join(APP_NAME)
 }
 pub(crate) fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::create_dir_all(path.parent().context("无效目录")?)?;
@@ -283,7 +330,9 @@ async fn main() -> Result<()> {
     let _cache = network::CacheGuard;
     let _encoding = ConsoleEncoding::utf8();
     let fragment = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
-        .join(r"Microsoft\Windows Terminal\Fragments\EasySSH\easyssh.json");
+        .join(r"Microsoft\Windows Terminal\Fragments")
+        .join(APP_NAME)
+        .join("easyssh.json");
     match env::args().nth(1).as_deref() {
         Some("action-upload") => {
             let action_path = env::args_os().nth(2).context("Listary 未传入文件路径")?;
@@ -295,9 +344,9 @@ async fn main() -> Result<()> {
             let command = format!("\"{}\"", env::current_exe()?.display());
             save(
                 &fragment,
-                &serde_json::json!({"profiles":[{"name":"EasySSH","guid":"{4093330b-71f2-4d63-920a-941f781d384d}","commandline":command,"startingDirectory":"%USERPROFILE%"}]}),
+                &serde_json::json!({"profiles":[{"name":APP_NAME,"guid":PROFILE_GUID,"commandline":command,"startingDirectory":"%USERPROFILE%"}]}),
             )?;
-            println!("已注册 EasySSH，请重启 WT")
+            println!("已注册 {APP_NAME}，请重启 WT")
         }
         Some("uninstall") => {
             if fragment.exists() {
@@ -305,7 +354,10 @@ async fn main() -> Result<()> {
             }
             println!("已移除入口，连接数据保留")
         }
-        Some("version") => println!("EasySSH {} · Rust / Windows x64", env!("CARGO_PKG_VERSION")),
+        Some("version") => println!(
+            "{APP_NAME} {} · Rust / Windows x64",
+            env!("CARGO_PKG_VERSION")
+        ),
         Some(operation @ ("export" | "import")) => {
             let mut vault = vault::Vault::open(&root())?;
             exchange(&mut vault, operation == "import")?;
@@ -316,6 +368,14 @@ async fn main() -> Result<()> {
                 "{}",
                 sshconfig::diagnose().unwrap_or_else(|error| format!("SSH config · {error:#}"))
             );
+            if LOCAL_ONLY {
+                println!(
+                    "配置 {}\nWT 注册 {}\n凭据仅在本机加密保存",
+                    root().display(),
+                    fragment.exists()
+                );
+                return Ok(());
+            }
             println!(
                 "配置 {}\nWT 注册 {}\nSSH Agent {}",
                 root().display(),

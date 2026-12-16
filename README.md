@@ -1,5 +1,22 @@
 # EasySSH 2.5.2 · Rust · Windows x64
 
+## EasySSH Local 本地版
+
+本地版使用独立的 Windows Terminal 配置和 `%LOCALAPPDATA%\EasySSH Local` 数据目录，不调用 Bitwarden 或 SSH Agent，也不会自动迁移标准版的连接。以下安装向导说明适用于标准版。
+
+- 新建 SSH 或 SFTP 连接时，填写主机和用户名，默认首次登录时输入密码，验证成功后生成密钥并通过 SFTP 将公钥追加到服务器的 `authorized_keys`。私钥使用 Windows DPAPI 加密保存在本机。后续连接直接用本机密钥签名。
+- 选择「本地保险库 → 创建新凭据 → 账号密码」后，首次验证成功才保存密码。FTP 默认使用账号密码。只想临时输入密码时，可切换认证方式。
+- 按 F2 可复用已有连接的凭据。复用密钥时，目标账号须已授权对应公钥。删除最后一个引用某密码的连接后，该密码也从当前保险库移除。
+- F7 手动导出的加密备份包含保存的登录密码，不包含本机 DPAPI 私钥。请妥善保管备份和导出密码。
+
+在项目根目录用 PowerShell 单独构建本地版。注册前把程序放到长期保留的位置，执行 `install` 后重启 Windows Terminal 即可选择「EasySSH Local」。
+
+```powershell
+cargo build --locked --release --features local-only --target-dir target/local
+Copy-Item target/local/release/easyssh.exe .\EasySSH-Local.exe
+.\EasySSH-Local.exe install
+```
+
 ## 安装
 
 在 [GitHub Releases](https://github.com/MindednessKind/EasySSH/releases/latest) 下载 `EasySSH-<版本号>-Setup-x64.exe`。安装包内含主程序，使用 Windows 自带的 .NET Framework 4.x。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\EasySSH`，首次安装可点「浏览」选择位置。也可以点「保存便携版」选择单文件保存位置，不注册入口，也不下载可选工具。

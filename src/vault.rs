@@ -81,6 +81,41 @@ fn derive(password: &str, salt: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         .map_err(|error| anyhow::anyhow!("Argon2id key derivation: {error}"))?;
     Ok(key)
 }
+#[cfg(all(test, feature = "local-only"))]
+#[test]
+fn local_login_survives_restart_until_last_reference_is_deleted() -> Result<()> {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut vault = Vault::open(&root)?;
+    let mut host = crate::Host {
+        name: "fixture".into(),
+        protocol: "SSH".into(),
+        host: "localhost".into(),
+        port: "22".into(),
+        user: "demo".into(),
+        auth: "local".into(),
+        setup_login: true,
+        ..Default::default()
+    };
+    host.validate()?;
+    vault.save_login(std::slice::from_mut(&mut host), 0, "fixture-secret")?;
+    host.validate()?;
+    let mut other = host.clone();
+    other.name = "second".into();
+    vault.set_hosts(&[host.clone(), other.clone()])?;
+    let mut reopened = Vault::open(&root)?;
+    reopened.set_hosts(&[other])?;
+    assert_eq!(reopened.local_login(&host.item)?, "fixture-secret");
+    reopened.set_hosts(&[])?;
+    assert!(Vault::open(&root)?.local_login(&host.item).is_err());
+    for auth in ["bw", "agent"] {
+        host.auth = auth.into();
+        host.item.clear();
+        assert!(host.validate().is_err());
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn migration_restart_and_authenticated_import() -> Result<()> {
@@ -95,7 +130,7 @@ fn migration_restart_and_authenticated_import() -> Result<()> {
         host: "127.0.0.1".into(),
         port: "22".into(),
         user: "test".into(),
-        auth: "bw".into(),
+        auth: if crate::LOCAL_ONLY { "password" } else { "bw" }.into(),
         item: uuid::Uuid::new_v4().to_string(),
         favorite: true,
         remote: "/work".into(),
@@ -456,8 +491,44 @@ impl Vault {
         if let Some(values) = self.data["secrets"].as_object_mut() {
             values.retain(|id, _| hosts.iter().any(|host| host.proxy_secret_ref == *id))
         }
+        if let Some(values) = self.data["localLogins"].as_object_mut() {
+            values.retain(|id, _| hosts.iter().any(|h| h.auth == "local" && h.item == *id));
+        }
         self.data["hosts"] = serde_json::to_value(hosts)?;
         self.store()
+    }
+    pub fn local_login(&self, id: &str) -> Result<String> {
+        self.data["localLogins"][id]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .context("未找到本地密码，请重新创建凭据")
+    }
+    pub fn save_login(
+        &mut self,
+        hosts: &mut [crate::Host],
+        index: usize,
+        password: &str,
+    ) -> Result<()> {
+        ensure!(
+            crate::LOCAL_ONLY
+                && hosts[index].auth == "local"
+                && hosts[index].setup_login
+                && !password.is_empty(),
+            "本地登录凭据状态无效"
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let previous = self.data.clone();
+        self.data["localLogins"][&id] = Value::String(password.into());
+        hosts[index].item = id;
+        hosts[index].setup_login = false;
+        if let Err(err) = self.set_hosts(hosts) {
+            self.data = previous;
+            hosts[index].item.clear();
+            hosts[index].setup_login = true;
+            return Err(err);
+        }
+        Ok(())
     }
     pub fn appearance(&self) -> crate::ui::Appearance {
         serde_json::from_value(self.data["settings"]["Appearance"].clone()).unwrap_or_default()
@@ -499,6 +570,9 @@ impl Vault {
         let staged = Self::decode(self.path.clone(), bytes, Some(password))?;
         for host in staged.hosts()? {
             host.validate()?;
+            if host.auth == "local" && !host.item.is_empty() {
+                staged.local_login(&host.item)?;
+            }
             ensure!(host.proxy_secret.is_empty(), "无效凭据字段");
             if host.proxy_auth == "password" {
                 staged.secret(&host.proxy_secret_ref)?;

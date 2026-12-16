@@ -36,7 +36,7 @@ fn local(folder: &Path, host: &Host) -> Result<keys::PrivateKey> {
 }
 
 async fn load_agent(host: &Host) -> Result<Option<(AgentClient<NamedPipeClient>, PublicKey)>> {
-    if env::var_os("EASYSSH_NO_AGENT").is_some() {
+    if LOCAL_ONLY || env::var_os("EASYSSH_NO_AGENT").is_some() {
         return Ok(None);
     }
     let Ok(mut signer) = agent().await else {
@@ -178,6 +178,10 @@ pub(super) fn finish_login(
     loading: &Loading,
     verified: Option<&str>,
 ) -> Result<()> {
+    if LOCAL_ONLY {
+        loading.stage("正在加密保存本地凭据")?;
+        return vault.save_login(hosts, index, verified.context("没有已验证的密码")?);
+    }
     let mut screen = loading.screen.lock().unwrap();
     let mut wait = bitwarden::Wait(Some(&mut screen));
     let host = &mut hosts[index];
@@ -234,6 +238,10 @@ fn login_payload_is_separate_from_host_metadata() -> Result<()> {
         setup_login: true,
         ..Host::default()
     };
+    if LOCAL_ONLY {
+        assert!(host.validate().is_err());
+        return Ok(());
+    }
     host.validate()?;
     let input = login_input(&host, "fixture-only")?;
     let bytes = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(input.as_bytes())?);
@@ -369,7 +377,7 @@ pub(super) async fn configure(
 ) -> Result<()> {
     loading.stage("准备 Ed25519 密钥")?;
     let host = &mut hosts[index];
-    let bw = host.auth == "bw";
+    let bw = !LOCAL_ONLY && host.auth == "bw";
     if (bw && host.item.is_empty()) || (!bw && host.managed_key.is_empty()) {
         let key = keys::PrivateKey::random(&mut rand::rngs::OsRng, keys::Algorithm::Ed25519)?;
         if bw {
@@ -394,7 +402,7 @@ pub(super) async fn configure(
         })
         .await
         .context("远端公钥配置失败，重连将复用现有密钥")?;
-    if !bw {
+    if !bw && !LOCAL_ONLY {
         // A disabled or read-only agent is fine: DPAPI remains available.
         let _ = timeout(Duration::from_secs(3), load_agent(host)).await;
     }

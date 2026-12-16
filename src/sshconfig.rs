@@ -242,7 +242,12 @@ impl Config {
                 .replace("%h", alias),
             port: values.get("port").copied().unwrap_or("22").into(),
             user: values.get("user").copied().unwrap_or(&self.username).into(),
-            auth: "agent".into(),
+            auth: if crate::LOCAL_ONLY {
+                "password"
+            } else {
+                "agent"
+            }
+            .into(),
             ..Default::default()
         };
         if let Some(identity) = values
