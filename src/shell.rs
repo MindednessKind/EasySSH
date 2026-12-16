@@ -224,7 +224,7 @@ impl Link {
         Ok(())
     }
 }
-pub async fn run(host: &Host, peer: &str, client: &Session) -> Result<()> {
+pub async fn run(host: &Host, peer: &str, client: &Session, screen: Screen) -> Result<()> {
     let channel = client.channel_open_session().await?;
     let (width, height) = crossterm::terminal::size()?;
     channel
@@ -239,10 +239,10 @@ pub async fn run(host: &Host, peer: &str, client: &Session) -> Result<()> {
         )
         .await?;
     channel.request_shell(true).await?;
-    interact(host, peer, Some(client), Link::Ssh(channel)).await
+    interact(host, peer, Some(client), Link::Ssh(channel), screen).await
 }
-pub async fn telnet(host: &Host, peer: &str, socket: TcpStream) -> Result<()> {
-    interact(host, peer, None, Link::Telnet(socket, 0)).await
+pub async fn telnet(host: &Host, peer: &str, socket: TcpStream, screen: Screen) -> Result<()> {
+    interact(host, peer, None, Link::Telnet(socket, 0), screen).await
 }
 #[derive(Default)]
 struct Directory {
@@ -362,8 +362,13 @@ fn drop_probe_releases_ordinary_shell_input() {
     }
 }
 
-async fn interact(host: &Host, peer: &str, client: Option<&Session>, mut link: Link) -> Result<()> {
-    let mut screen = Screen::open()?;
+async fn interact(
+    host: &Host,
+    peer: &str,
+    client: Option<&Session>,
+    mut link: Link,
+    mut screen: Screen,
+) -> Result<()> {
     let (width, height) = crossterm::terminal::size()?;
     let mut parser = vt100::Parser::new(height.saturating_sub(2).max(1), width, 5000);
     let mut dirty = true;
@@ -530,8 +535,7 @@ async fn interact(host: &Host, peer: &str, client: Option<&Session>, mut link: L
                         target.extra.insert("UploadFallback".into(), true.into());
                     }
                 }
-                drop(screen);
-                if let Err(error) = files::sftp(&target, peer, client, paths).await {
+                if let Err(error) = files::sftp(&target, peer, client, paths, screen).await {
                     note = clean(&error.to_string())
                 }
                 screen = Screen::open()?;

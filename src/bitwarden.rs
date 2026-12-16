@@ -26,20 +26,25 @@ impl Wait<'_> {
         stage: &str,
         failure: &str,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        self.run_until(cmd, stage, failure, Duration::from_secs(30))
+        self.run_until(cmd, stage, failure, Duration::from_secs(30), None)
     }
 
-    fn run_until(
+    pub(crate) fn run_until(
         &mut self,
         cmd: &mut std::process::Command,
         stage: &str,
         failure: &str,
         limit: Duration,
+        input: Option<Zeroizing<String>>,
     ) -> Result<Zeroizing<Vec<u8>>> {
         use std::{io::Read, process::Stdio};
         self.progress(stage, Duration::ZERO)?;
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -47,6 +52,12 @@ impl Wait<'_> {
         let mut pipe = child.stdout.take().expect("piped stdout");
         // Drain concurrently: a vault listing can exceed the Windows pipe buffer.
         let result = (|| -> Result<_> {
+            let writer = if let Some(input) = input {
+                let mut stdin = child.stdin.take().context("未打开 CLI 输入管道")?;
+                Some(std::thread::Builder::new().spawn(move || stdin.write_all(input.as_bytes()))?)
+            } else {
+                None
+            };
             let reader = std::thread::Builder::new().spawn(move || -> io::Result<_> {
                 let mut bytes = Zeroizing::new(Vec::new());
                 pipe.read_to_end(&mut bytes)?;
@@ -62,7 +73,10 @@ impl Wait<'_> {
                 );
                 if let Some(status) = child.try_wait()? {
                     ensure!(status.success(), "{failure}");
-                    if reader.is_finished() {
+                    if reader.is_finished() && writer.as_ref().is_none_or(|w| w.is_finished()) {
+                        if let Some(w) = writer {
+                            w.join().map_err(|_| anyhow::anyhow!("CLI 输入中断"))??;
+                        }
                         return Ok(reader
                             .join()
                             .map_err(|_| anyhow::anyhow!("Bitwarden 输出读取中断"))??);
@@ -118,6 +132,7 @@ fn cli_wait_bounds_and_drains_stdout() -> Result<()> {
             "同步测试",
             "测试失败",
             Duration::from_millis(250),
+            None,
         )
         .unwrap_err();
     assert!(error.to_string().contains("超时"));

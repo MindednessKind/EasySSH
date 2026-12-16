@@ -197,6 +197,7 @@ async fn browse(
     home: String,
     mut upload: Vec<PathBuf>,
     session: Option<&network::Session>,
+    mut screen: Screen,
 ) -> Result<()> {
     let mut panes = [Pane::default(), Pane::default()];
     let local = if host.local.is_empty() {
@@ -223,7 +224,6 @@ async fn browse(
         panes[1].load(&mut remote, 1, fallback).await?;
         upload_title = "当前目录不可用 · 请核对上传路径";
     }
-    let mut screen = Screen::open()?;
     let mut active = 0usize;
     let mut clip: Option<(usize, String, Vec<Entry>)> = None;
     let mut click = Click::default();
@@ -833,7 +833,7 @@ fn cancelled() -> Result<bool> {
         && matches!(event::read()?, Event::Key(key) if key.code == Key::Esc && key.kind != event::KeyEventKind::Release))
 }
 
-struct Ftp {
+pub(crate) struct Ftp {
     pending_reply: bool,
     stream: BufReader<TcpStream>,
     host: Host,
@@ -958,14 +958,12 @@ enum Remote {
     Sftp(SftpSession),
     Ftp(Box<Ftp>),
 }
-pub async fn ftp(
+pub(crate) async fn ftp_login(
     host: &Host,
-    peer: &str,
     socket: TcpStream,
-    password: String,
+    password: &str,
     proxy_secret: String,
-    upload: Vec<PathBuf>,
-) -> Result<String> {
+) -> Result<Ftp> {
     let mut ftp = Ftp {
         pending_reply: true,
         stream: BufReader::new(socket),
@@ -980,8 +978,21 @@ pub async fn ftp(
             "FTP 登录失败"
         )
     } else {
-        ensure!(code == 230, "FTP 登录失败")
+        ensure!(code == 230, "FTP 登录失败");
+        ensure!(
+            !host.setup_login,
+            "服务器没有验证密码，未创建 Bitwarden 条目"
+        );
     };
+    Ok(ftp)
+}
+pub(crate) async fn ftp(
+    host: &Host,
+    peer: &str,
+    mut ftp: Ftp,
+    upload: Vec<PathBuf>,
+    screen: Screen,
+) -> Result<String> {
     ftp.ok("TYPE I").await?;
     let home = ftp
         .ok("PWD")
@@ -997,6 +1008,7 @@ pub async fn ftp(
         home.clone(),
         upload,
         None,
+        screen,
     )
     .await?;
     Ok(home)
@@ -1014,6 +1026,7 @@ pub async fn sftp(
     peer: &str,
     client: &network::Session,
     drop: Vec<PathBuf>,
+    screen: Screen,
 ) -> Result<String> {
     let channel = client.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
@@ -1027,6 +1040,7 @@ pub async fn sftp(
         home.clone(),
         drop,
         Some(client),
+        screen,
     )
     .await?;
     Ok(home)

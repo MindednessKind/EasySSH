@@ -19,7 +19,10 @@ fn label(value: &str) -> &str {
         other => other,
     }
 }
-fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
+fn form(screen: &mut Screen, mut host: Host, new: bool) -> Result<Option<Host>> {
+    let mut automatic = new || host.setup_key || host.setup_login;
+    let mut create_login = host.setup_login;
+    let original_key = host.key.clone();
     let has_bw = network::bw_path().is_some();
     let mut focus = 0usize;
     let mut last_focus = 0;
@@ -31,10 +34,24 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
             caret = Input::default();
             last_focus = focus;
         }
+        let supports_setup = matches!(host.protocol.as_str(), "SSH" | "SFTP")
+            && matches!(host.auth.as_str(), "agent" | "bw");
+        let bitwarden = host.auth == "bw" && host.protocol != "Telnet";
+        host.setup_login = bitwarden && automatic && (create_login || host.protocol == "FTP");
+        host.setup_key = supports_setup && automatic && !host.setup_login;
         let mut fields = vec!["名称", "协议", "主机", "端口"];
         if host.protocol != "Telnet" {
             fields.extend(["用户名", "认证"]);
+            if bitwarden {
+                fields.push("凭据来源");
+                if automatic && supports_setup {
+                    fields.push("凭据类型");
+                }
+            } else if supports_setup {
+                fields.push("首次登录");
+            }
             match host.auth.as_str() {
+                _ if host.setup_key || host.setup_login => {}
                 "agent" => fields.push("密钥指纹"),
                 "key" => fields.push("私钥路径"),
                 "bw" => fields.push("认证条目"),
@@ -76,7 +93,25 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                     "代理密码" => &host.proxy_secret,
                     _ => &host.key,
                 };
-                let shown = if matches!(field, "协议" | "认证" | "代理" | "代理认证") {
+                let shown = if field == "凭据来源" {
+                    if automatic {
+                        "‹ 创建新凭据 ›".into()
+                    } else {
+                        "‹ 使用已有凭据 ›".into()
+                    }
+                } else if field == "凭据类型" {
+                    if create_login {
+                        "‹ 账号密码 · 验证成功后同步 ›".into()
+                    } else {
+                        "‹ SSH 密钥 · 自动生成并同步 ›".into()
+                    }
+                } else if field == "首次登录" {
+                    if automatic {
+                        "‹ 密码登录后生成密钥 · Agent / DPAPI ›".into()
+                    } else {
+                        "‹ 使用已有凭据 ›".into()
+                    }
+                } else if matches!(field, "协议" | "认证" | "代理" | "代理认证") {
                     format!(
                         "‹  {}  ›",
                         if field == "代理认证" {
@@ -124,7 +159,18 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                     format!("  {field}").fg(if active { ACCENT } else { DIM }),
                     name,
                 );
-                if active && !matches!(field, "协议" | "认证" | "代理" | "代理认证" | "认证条目")
+                if active
+                    && !matches!(
+                        field,
+                        "协议"
+                            | "认证"
+                            | "代理"
+                            | "代理认证"
+                            | "认证条目"
+                            | "首次登录"
+                            | "凭据来源"
+                            | "凭据类型"
+                    )
                 {
                     caret.input_line(frame, content, &clean(&shown));
                 } else {
@@ -142,7 +188,20 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
             frame.render_widget(
                 format!(
                     "  {}",
-                    if note.is_empty() && !has_bw && fields[focus] == "认证" {
+                    if note.is_empty() && new && fields[focus] == "名称" {
+                        "留空使用主机地址 · Tab 切换 · Ctrl+S 保存"
+                    } else if note.is_empty()
+                        && bitwarden
+                        && matches!(fields[focus], "认证" | "凭据来源" | "凭据类型" | "认证条目")
+                    {
+                        if !automatic {
+                            "F2 同步并选择已有凭据 · Ctrl+S 保存"
+                        } else if host.setup_login {
+                            "首次登录验证成功后，将账号密码保存到 Bitwarden"
+                        } else {
+                            "首次密码登录后生成 SSH 密钥并同步到 Bitwarden"
+                        }
+                    } else if note.is_empty() && !has_bw && fields[focus] == "认证" {
                         "Bitwarden 不可用 · 需要官方 bw.exe"
                     } else if note.is_empty() {
                         "Tab 切换   ← → 移动或选择   Ctrl+A 全选   F2 搜索条目"
@@ -183,7 +242,14 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                         focus = *index;
                         if !matches!(
                             fields[focus],
-                            "协议" | "认证" | "代理" | "代理认证" | "认证条目"
+                            "协议"
+                                | "认证"
+                                | "代理"
+                                | "代理认证"
+                                | "认证条目"
+                                | "首次登录"
+                                | "凭据来源"
+                                | "凭据类型"
                         ) {
                             last_focus = focus;
                             caret.focus_at(mouse.column);
@@ -230,24 +296,58 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
             "Tab" | "Down" | "Enter" => focus = (focus + 1) % fields.len(),
             "BackTab" | "Up" => focus = (focus + fields.len() - 1) % fields.len(),
             "Ctrl+S" => {
-                if host.auth == "bw" && host.protocol != "Telnet" && host.item.is_empty() {
+                if new && host.name.trim().is_empty() {
+                    host.name = host.host.clone();
+                }
+                if !host.setup_key
+                    && !host.setup_login
+                    && host.auth == "bw"
+                    && host.protocol != "Telnet"
+                    && host.item.is_empty()
+                {
                     note = "请先选择可用的 Bitwarden 认证条目".into();
                     continue;
+                }
+                if !host.managed_key.is_empty()
+                    && host.auth == "agent"
+                    && !host.setup_key
+                    && host.key != original_key
+                {
+                    host.managed_key.clear();
                 }
                 if let Err(error) = host.validate() {
                     note = error.to_string();
                     continue;
                 }
-                if host.auth == "bw" && host.protocol != "Telnet" {
+                if !host.setup_key
+                    && !host.setup_login
+                    && host.auth == "bw"
+                    && host.protocol != "Telnet"
+                {
                     binding = true;
                     note = format!("{} 绑定到 {}？", host.bw_type(), host.target());
                     continue;
                 }
                 return Ok(Some(host));
             }
-            "F2" if host.auth == "bw" => {
-                if let Err(error) = network::pick(screen, &mut host) {
-                    note = error.to_string()
+            "F2" if host.auth == "bw" => match network::pick(screen, &mut host) {
+                Ok(()) => automatic = false,
+                Err(error) => note = error.to_string(),
+            },
+            "Left" | "Right" | "Space" if field == "凭据类型" => {
+                create_login = !create_login;
+                host.item.clear();
+                host.bitwarden_fingerprint.clear();
+                host.extra.remove("BitwardenLabel");
+            }
+            "Left" | "Right" | "Space" if matches!(field, "首次登录" | "凭据来源") => {
+                automatic = !automatic;
+                if automatic {
+                    host.key.clear();
+                    host.managed_key.clear();
+                    host.item.clear();
+                    host.bitwarden_fingerprint.clear();
+                    host.extra.remove("BitwardenLabel");
                 }
             }
             "Left" | "Right" | "Space"
@@ -263,12 +363,17 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                             _ => "22",
                         }
                         .into();
-                        if host.protocol == "FTP" && !AUTH[2..].contains(&host.auth.as_str()) {
-                            host.auth = "password".into()
+                        if host.protocol == "FTP" {
+                            if !AUTH[2..].contains(&host.auth.as_str())
+                                || host.bw_key()
+                                || host.item.is_empty()
+                            {
+                                host.auth = "password".into();
+                            }
+                            automatic = false;
                         }
                     }
                     "认证" => {
-                        let old = host.auth.clone();
                         let choices = if host.protocol == "FTP" {
                             &AUTH[2..]
                         } else {
@@ -278,16 +383,16 @@ fn form(screen: &mut Screen, mut host: Host) -> Result<Option<Host>> {
                         if host.auth == "bw" && !has_bw {
                             cycle(&mut host.auth, choices, back);
                             note = "Bitwarden 不可用 · 需要官方 bw.exe".into();
-                            continue;
                         }
-                        if host.auth == "bw"
-                            && let Err(error) = network::pick(screen, &mut host)
-                        {
-                            note = error.to_string();
-                            host.auth = old;
-                            continue;
+                        if host.auth == "bw" {
+                            automatic = new;
+                            create_login = false;
                         }
-                        host.key.clear()
+                        host.key.clear();
+                        host.managed_key.clear();
+                        host.item.clear();
+                        host.bitwarden_fingerprint.clear();
+                        host.extra.remove("BitwardenLabel");
                     }
                     "代理" => cycle(&mut host.proxy, &["", "SOCKS5", "HTTP CONNECT"], back),
                     "代理认证" => {
@@ -486,7 +591,11 @@ pub async fn run(
                 let inner = card(frame, side, "连接详情", false);
                 if let Some(index) = current {
                     let host = &hosts[index];
-                    let auth = if host.auth == "bw" {
+                    let auth = if host.setup_login {
+                        "新建账号密码 · Bitwarden".into()
+                    } else if host.setup_key {
+                        format!("首次生成 · {}", label(&host.auth))
+                    } else if host.auth == "bw" {
                         format!("{} Bitwarden", host.bw_type())
                     } else {
                         label(&host.auth).to_owned()
@@ -727,7 +836,7 @@ pub async fn run(
                         auth: "agent".into(),
                         ..Default::default()
                     });
-                if let Some(mut updated) = form(&mut screen, host)? {
+                if let Some(mut updated) = form(&mut screen, host, index.is_none())? {
                     sshconfig::pin(&mut updated);
                     vault.stage_proxy(&mut updated);
                     selected = Some(index.unwrap_or(hosts.len()));
@@ -749,21 +858,13 @@ pub async fn run(
                             vault.set_hosts(&hosts)?
                         }
                         "d" | "D" | "Delete" => modal = "删除连接",
-                        "F6" => {
-                            let host = hosts[index].clone();
-                            if host.protocol == "SSH" || host.protocol == "SFTP" {
-                                drop(screen);
-                                note = match crate::ops::run(&host, &vault).await {
-                                    Ok(_) => "已返回连接列表".into(),
-                                    Err(error) => format!("运维面板 · {error:#}"),
-                                };
-                                screen = Screen::open()?;
-                            } else {
+                        "Enter" | "F4" | "F6" => {
+                            let host = &hosts[index];
+                            let ops = action == "F6";
+                            if ops && !matches!(host.protocol.as_str(), "SSH" | "SFTP") {
                                 note = "该协议不支持服务器运维面板".into();
+                                continue;
                             }
-                        }
-                        "Enter" | "F4" => {
-                            let mut host = hosts[index].clone();
                             if let Err(error) = host.validate() {
                                 note = error.to_string();
                                 continue;
@@ -773,18 +874,22 @@ pub async fn run(
                             {
                                 vault.set_last(&host.target())?;
                             }
-                            drop(screen);
-                            let drop = pending_upload.clone().into_iter().collect();
+                            let upload = pending_upload.clone().into_iter().collect();
                             note = match network::connect_with_upload(
-                                &mut host,
+                                screen,
+                                &mut hosts,
+                                index,
+                                &mut vault,
                                 action == "F4" || pending_upload.is_some(),
-                                &vault,
-                                drop,
+                                ops,
+                                upload,
                             )
                             .await
                             {
                                 Ok(directories) => {
-                                    pending_upload = None;
+                                    if !ops {
+                                        pending_upload = None;
+                                    }
                                     let mut changed = false;
                                     if let Some((local, remote)) = directories {
                                         if hosts[index].local.is_empty() {

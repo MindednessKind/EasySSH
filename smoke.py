@@ -1,4 +1,4 @@
-import asyncio, json, logging, os, re, tempfile, threading
+import asyncio, json, logging, os, re, subprocess, sys, tempfile, threading
 from pathlib import Path
 import asyncssh, winpty
 from pyftpdlib.authorizers import DummyAuthorizer
@@ -12,10 +12,16 @@ attempts = []
 class LocalSSH(asyncssh.SSHServer):
     def begin_auth(self, username):
         self.user = username
-        return username in ('direct', 'interactive')
+        return username in ('direct', 'interactive', 'enroll')
 
     def password_auth_supported(self):
-        return self.user == 'direct'
+        return self.user in ('direct','enroll')
+
+    def public_key_auth_supported(self):
+        return self.user == 'enroll'
+
+    def validate_public_key(self, username, key):
+        return self.authorized.is_file() and key.export_public_key().strip() in self.authorized.read_bytes().splitlines()
 
     def validate_password(self, username, password):
         attempts.append(username)
@@ -73,6 +79,7 @@ async def run(root):
     local, remote = (root / name for name in ['local', 'remote'])
     for folder in [local, remote]:
         folder.mkdir()
+    LocalSSH.authorized=remote/'.ssh'/'authorized_keys'
     ssh = await asyncssh.create_server(LocalSSH, '127.0.0.1', 0,
         server_host_keys=[asyncssh.generate_private_key('ssh-ed25519')], process_factory=shell,
         sftp_factory=lambda channel: asyncssh.SFTPServer(channel, chroot=str(remote)))
@@ -84,7 +91,9 @@ async def run(root):
     tel = await asyncio.start_server(telnet, '127.0.0.1', 0)
     failures = []
     for protocol, port in [('direct',ssh.get_port()),('interactive',ssh.get_port()),('SSH',ssh.get_port()), ('SFTP',ssh.get_port()),
-                           ('FTP',ftp.socket.getsockname()[1]), ('Telnet',tel.sockets[0].getsockname()[1])]:
+                           ('FTP',ftp.socket.getsockname()[1]), ('Telnet',tel.sockets[0].getsockname()[1]),('enroll',ssh.get_port()),('bw-enroll',ssh.get_port()),('bw-login',ssh.get_port()),('bw-ftp',ftp.socket.getsockname()[1])]:
+        if sys.argv[1:] and protocol not in sys.argv[1:]:
+            continue
         config=root/protocol/'EasySSH'
         config.mkdir(parents=True)
         local=config.parent/'files'
@@ -95,15 +104,23 @@ async def run(root):
             host.update(Protocol='SSH', User=protocol, Auth='password')
         if protocol=='SSH':
             (config.parent/'ssh_config').write_text(f'Host imported-demo\n HostName 127.0.0.1\n User demo\n Port {port}\n')
-        else:
+        elif protocol not in ('enroll','bw-enroll','bw-login','bw-ftp'):
             (config/'connections.json').write_text(json.dumps([host]))
         executable = str(Path('target/release/easyssh.exe').resolve())
         action = config.parent/'action file.txt'
         if protocol=='SFTP':
             action.write_bytes(b'LISTARY')
             executable = [executable, 'action-upload', str(action)]
-        proc = winpty.PtyProcess.spawn(executable,cwd=str(local),
-                env=dict(os.environ, APPDATA=str(config.parent), EASYSSH_SSH_CONFIG=str(config.parent/'ssh_config')), dimensions=(26,110))
+        child_env=dict(os.environ, EASYSSH_NO_AGENT='1', APPDATA=str(config.parent),
+                       EASYSSH_SSH_CONFIG=str(config.parent/'ssh_config'))
+        if protocol.startswith('bw-'):
+            compiler=Path(os.environ['SystemRoot'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+            subprocess.run([compiler,'/nologo','/r:System.Web.Extensions.dll',
+                            f'/out:{config.parent / "bw.exe"}',str(Path('tests/BitwardenStub.cs').resolve())],check=True)
+            child_env.update(PATH=str(config.parent)+os.pathsep+os.environ['PATH'],
+                             BW_SESSION='fixture-only', EASYSSH_BW_FIXTURE=str(config.parent),
+                             BITWARDENCLI_APPDATA_DIR=str(config.parent/'bw'))
+        proc = winpty.PtyProcess.spawn(executable,cwd=str(local),env=child_env,dimensions=(26,110))
         output = []
         def collect(proc, output):
             try:
@@ -140,6 +157,94 @@ async def run(root):
                 await send(' ','折线')
                 await send('j ','开启')
                 await send('\r','连接中心')
+            if protocol=='bw-ftp':
+                await send('n','首次登录')
+                await send('VaultFTP\t\x1b[C\x1b[C','FTP')
+                await send(f'\t127.0.0.1\t\x01{port}\tdemo\t\x1b[D','创建新凭据')
+                await send('\x13','连接中心')
+                await send('\r','明文传输')
+                await send('y\r','首次登录密码')
+                await send('localtest\r','同步失败',1.2)
+                await send('\r','明文传输',1.2)
+                await send('y\r','远程',1.2)
+                assert (config.parent/'calls.txt').read_text().splitlines()==['create','sync','sync','get','get']
+                await send('q','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol,'PASS')
+                continue
+            if protocol=='bw-login':
+                await send('n','首次登录')
+                await send(f'BWlogin\t\t127.0.0.1\t\x01{port}\tdirect\t\x1b[D','创建新凭据')
+                await send('\t\t ','账号密码')
+                await send('\x13','连接中心')
+                await send('\r','连接确认')
+                await send('y\r','首次登录密码')
+                await send('invalid-fixture\r','SSH 拒绝')
+                calls=config.parent/'calls.txt'
+                assert not calls.exists()
+                await send('\r','首次登录密码')
+                await send('fixture-only\r','同步失败',1.2)
+                await send('\r','READY',1.2)
+                assert calls.read_text().splitlines()==['create','sync','sync','get','get']
+                await send('exit\r','连接中心')
+                await send('e','使用已有凭据')
+                await send('\x1bOQ','同步后搜索')
+                await send('\r','smoke')
+                assert calls.read_text().splitlines()[-2:]==['sync','list']
+                await send('\r','连接设置')
+                await send('\x1b','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol,'PASS')
+                continue
+            if protocol=='bw-enroll':
+                await send('n','首次登录')
+                await send(f'BW\t\t127.0.0.1\t\x01{port}\tenroll\t\x1b[D','自动生成并同步')
+                await send('\x13','连接中心')
+                auth_file=LocalSSH.authorized
+                before=auth_file.read_bytes() if auth_file.exists() else b''
+                await send('\r','连接确认')
+                await send('y\r','首次登录密码')
+                await send('fixture-only\r','同步失败',1.2)
+                assert not auth_file.exists() or auth_file.read_bytes()==before
+                await send('\r','首次登录密码')
+                await send('fixture-only\r','READY',1.2)
+                assert (config.parent/'calls.txt').read_text().splitlines()==['create','sync','sync','get']
+                public=json.loads((config.parent/'public.json').read_text())['sshKey']['publicKey']
+                assert auth_file.read_bytes()==before+public.encode()+b'\n'
+                assert not (config/'keys').exists()
+                await send('exit\r','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol,'PASS')
+                continue
+            if protocol=='enroll':
+                await send('n','首次登录')
+                await send(f'New\t\t127.0.0.1\t\x01{port}\tenroll\x13','连接中心',.9)
+                auth_file=LocalSSH.authorized
+                auth_file.parent.mkdir()
+                auth_file.write_bytes(b'# keep existing')
+                await send('\r','连接确认')
+                await send('y\r','首次登录密码')
+                await send('fixture-only\r','READY',1.2)
+                saved=auth_file.read_bytes()
+                assert saved.startswith(b'# keep existing\nssh-ed25519 ')
+                assert len(list((config/'keys').glob('*.dpapi')))==1
+                await send('exit\r','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                proc=winpty.PtyProcess.spawn(executable,cwd=str(local),env=child_env,dimensions=(26,110))
+                output=[]
+                threading.Thread(target=collect,args=(proc,output),daemon=True).start()
+                await send('','连接中心',.8)
+                await send('\r','READY',1.2)
+                assert auth_file.read_bytes()==saved and attempts.count('enroll')==1
+                await send('exit\r','连接中心')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol,'PASS')
+                continue
             await send('\r')
             if protocol in ('direct','interactive'):
                 await send('y\r','登录密码',.65)

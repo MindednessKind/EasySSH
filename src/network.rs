@@ -1,4 +1,5 @@
-use super::{ui::*, *};
+use super::{loading::Loading, ui::*, *};
+mod enrollment;
 use russh::{
     client,
     keys::{self, HashAlg, PublicKey, agent::client::AgentClient},
@@ -131,6 +132,15 @@ fn bw<T: serde::de::DeserializeOwned>(
     sync: bool,
     wait: &mut bitwarden::Wait<'_>,
 ) -> Result<T> {
+    bw_command(args, stored, sync, wait, None)
+}
+fn bw_command<T: serde::de::DeserializeOwned>(
+    args: &[&str],
+    stored: Option<bitwarden::Credentials>,
+    sync: bool,
+    wait: &mut bitwarden::Wait<'_>,
+    input: Option<Zeroizing<String>>,
+) -> Result<T> {
     let exe = bw_path().context("Bitwarden 不可用 · 需要官方 bw.exe")?;
     let scope = stored
         .as_ref()
@@ -178,13 +188,24 @@ fn bw<T: serde::de::DeserializeOwned>(
         )?;
         NEED_SYNC.store(false, std::sync::atomic::Ordering::Relaxed)
     }
-    let bytes = wait.run(
+    let create = input.is_some();
+    let bytes = wait.run_until(
         bitwarden::command(&exe, profile.as_deref())
             .args(args)
             .arg("--nointeraction")
             .env("BW_SESSION", &*session),
-        "读取本地条目",
-        "Bitwarden 条目读取失败，请检查 CLI 登录状态",
+        if create {
+            "创建 Bitwarden 凭据"
+        } else {
+            "读取本地条目"
+        },
+        if create {
+            "Bitwarden 创建失败，请核对保险库和 CLI 版本"
+        } else {
+            "Bitwarden 条目读取失败，请检查 CLI 登录状态"
+        },
+        Duration::from_secs(30),
+        input,
     )?;
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Bitwarden 返回的数据格式无效"))
 }
@@ -357,7 +378,7 @@ fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizin
                 if secret {
                     &[("Enter", "解锁"), ("Esc", "取消")]
                 } else {
-                    &[("Enter", "本地搜索"), ("F5", "同步后搜索"), ("Esc", "取消")]
+                    &[("Enter", "同步后搜索"), ("F3", "仅搜本地"), ("Esc", "取消")]
                 },
             );
         })?;
@@ -373,7 +394,8 @@ fn bw_input(screen: &mut Screen, secret: bool, detail: &str) -> Result<(Zeroizin
         };
         match action.as_str() {
             "Esc" | "Ctrl+C" => bail!("已取消选择"),
-            "Enter" => return Ok((value, false)),
+            "Enter" => return Ok((value, !secret)),
+            "F3" if !secret => return Ok((value, false)),
             "F5" if !secret => return Ok((value, true)),
             _ => caret.edit(&mut value, &event),
         }
@@ -446,8 +468,8 @@ pub fn pick(screen: &mut Screen, host: &mut Host) -> Result<()> {
     );
     Ok(())
 }
-pub fn password(host: &Host, _vault: &crate::vault::Vault) -> Result<String> {
-    if host.auth == "bw" {
+fn password(host: &Host, loading: &Loading) -> Result<String> {
+    if host.auth == "bw" && !host.setup_key && !host.setup_login {
         let stored = bitwarden::load(&root())?;
         let cache_key = format!(
             "{}\n{}",
@@ -464,7 +486,7 @@ pub fn password(host: &Host, _vault: &crate::vault::Vault) -> Result<String> {
             &["get", "item", &host.item],
             stored,
             false,
-            &mut bitwarden::Wait(None),
+            &mut bitwarden::Wait(Some(&mut loading.screen.lock().unwrap())),
         )
         .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
         ensure!(
@@ -478,7 +500,13 @@ pub fn password(host: &Host, _vault: &crate::vault::Vault) -> Result<String> {
         cache_bw_password(&cache_key, secret.to_owned());
         return Ok(secret.to_owned());
     }
-    let secret = rpassword::prompt_password("登录密码  ")?;
+    let secret = loading.prompt(if host.setup_login {
+        "首次登录密码 · 验证成功后，将此账号和密码保存到 Bitwarden 并同步。按 Esc 取消。"
+    } else if host.setup_key {
+        if host.auth=="bw" {"首次登录密码 · 验证成功后将 Ed25519 密钥同步到 Bitwarden，并在远端 .ssh/authorized_keys 添加公钥。"}
+        else {"首次登录密码 · 验证成功后将生成 Ed25519 密钥，由本机 DPAPI 加密，并在远端 .ssh/authorized_keys 添加公钥。"}
+    } else {"登录密码"})?;
+    loading.stage("验证登录密码")?;
     ensure!(!secret.is_empty(), "已取消");
     Ok(secret)
 }
@@ -678,7 +706,12 @@ pub(crate) async fn dial_data(host: &Host, password: &str, port: u16) -> Result<
     }
     Ok(stream)
 }
-pub struct Verify(String, u16, Vec<(usize, PublicKey)>);
+pub struct Verify(
+    String,
+    u16,
+    Vec<(usize, PublicKey)>,
+    std::sync::Weak<Mutex<Screen>>,
+);
 
 impl Verify {
     fn load(host: &str, port: u16) -> Result<Self> {
@@ -689,7 +722,7 @@ impl Verify {
         } else {
             Vec::new()
         };
-        Ok(Self(host.to_owned(), port, known))
+        Ok(Self(host.to_owned(), port, known, Default::default()))
     }
 
     fn config(&self) -> client::Config {
@@ -721,65 +754,103 @@ impl client::Handler for Verify {
             );
             return Ok(true);
         }
-        confirm(&format!(
-            "首次连接 {}:{}  {}  已核实指纹？",
-            self.0,
-            self.1,
-            key.fingerprint(HashAlg::Sha256)
-        ))?;
+        let screen = self.3.upgrade().context("连接窗口已关闭")?;
+        loading::confirm(
+            &mut screen.lock().unwrap(),
+            "SSH 主机指纹",
+            &format!(
+                "首次连接 {}:{}  {}  已核实指纹？",
+                self.0,
+                self.1,
+                key.fingerprint(HashAlg::Sha256)
+            ),
+        )?;
         keys::known_hosts::learn_known_hosts_path(&self.0, self.1, key, path)?;
         Ok(true)
     }
 }
 pub type Session = client::Handle<Verify>;
 pub async fn connect_with_upload(
-    host: &mut Host,
+    screen: Screen,
+    hosts: &mut [Host],
+    index: usize,
+    vault: &mut vault::Vault,
     files_only: bool,
-    vault: &crate::vault::Vault,
-    upload: Vec<std::path::PathBuf>,
+    operations: bool,
+    upload: Vec<PathBuf>,
 ) -> Result<Option<(String, String)>> {
-    println!("EasySSH  /  {}  ·  {}", host.name, host.target());
+    let mut host = hosts[index].clone();
+    let loading = Loading::new(screen, &host);
+    if host.setup_login && !host.item.is_empty() {
+        enrollment::finish_login(hosts, index, vault, &loading, None)?;
+        host = hosts[index].clone();
+    }
+    let host = &mut host;
     if host.local.is_empty() {
         host.local = env::current_dir()?.to_string_lossy().into_owned()
     }
     let port: u16 = host.port.parse()?;
     if host.protocol == "Telnet" {
         ensure!(!files_only, "Telnet 不支持文件管理");
-        confirm("Telnet 明文连接，继续？")?;
-        let socket = dial(host, port, vault).await?;
+        loading.confirm("Telnet 明文连接，继续？")?;
+        let socket = loading
+            .during("连接服务器", dial(host, port, vault))
+            .await?;
         let peer = host.host.clone();
-        shell::telnet(host, &peer, socket).await?;
+        shell::telnet(host, &peer, socket, loading.finish()?).await?;
         return Ok(None);
     }
     if host.protocol == "FTP" {
-        confirm("FTP 明文传输密码和文件，继续？")?;
+        loading.confirm("FTP 明文传输密码和文件，继续？")?;
         let local = if host.local.is_empty() {
             env::var("USERPROFILE").unwrap_or_default()
         } else {
             host.local.clone()
         };
-        let socket = dial(host, port, vault).await?;
+        let socket = loading
+            .during("连接服务器", dial(host, port, vault))
+            .await?;
         let peer = host.host.clone();
         let proxy_password = if host.proxy_auth == "password" {
             proxy_secret(host, vault)?
         } else {
             String::new()
         };
-        let remote = files::ftp(
-            host,
-            &peer,
-            socket,
-            password(host, vault)?,
-            proxy_password,
-            upload,
-        )
-        .await?;
+        let secret = Zeroizing::new(password(host, &loading)?);
+        loading.stage("登录 FTP · 加载目录")?;
+        let ftp = files::ftp_login(host, socket, &secret, proxy_password).await?;
+        if host.setup_login {
+            enrollment::finish_login(hosts, index, vault, &loading, Some(&secret))?;
+        }
+        drop(secret);
+        let remote = files::ftp(host, &peer, ftp, upload, loading.finish()?).await?;
         return Ok(Some((local, remote)));
     }
-    let (client, peer) = login(host, vault).await?;
+    let (client, peer, verified) = login(host, vault, &loading).await?;
+    if host.setup_login {
+        enrollment::finish_login(
+            hosts,
+            index,
+            vault,
+            &loading,
+            verified.as_ref().map(|s| s.as_str()),
+        )?;
+        *host = hosts[index].clone();
+    }
+    drop(verified);
+    if host.setup_key {
+        enrollment::configure(&client, hosts, index, vault, &loading).await?;
+        *host = hosts[index].clone();
+    }
+    if operations {
+        let mut screen = loading.finish()?;
+        ops::view(&mut screen, Some(&client), host, vec![]).await?;
+        return Ok(None);
+    }
+    loading.stage("连接成功 · 加载工作区")?;
     let local = host.local.clone();
     if files_only || host.protocol == "SFTP" {
-        let remote = files::sftp(host, &peer, &client, upload).await?;
+        let remote = files::sftp(host, &peer, &client, upload, loading.finish()?).await?;
         Ok(Some((local, remote)))
     } else {
         let home = if host.remote.is_empty() {
@@ -791,7 +862,7 @@ pub async fn connect_with_upload(
         } else {
             String::new()
         };
-        shell::run(host, &peer, &client).await?;
+        shell::run(host, &peer, &client, loading.finish()?).await?;
         Ok(Some((local, home)))
     }
 }
@@ -815,7 +886,7 @@ fn rejected(host: &Host, methods: &russh::MethodSet, partial: bool) -> anyhow::E
     if partial {
         return anyhow::anyhow!("SSH 已接受密码，仍需额外验证：{names}");
     }
-    if host.auth == "bw" {
+    if host.auth == "bw" && !host.setup_key && !host.setup_login {
         clear_passwords();
         NEED_SYNC.store(true, std::sync::atomic::Ordering::Relaxed);
         anyhow::anyhow!(
@@ -826,7 +897,19 @@ fn rejected(host: &Host, methods: &russh::MethodSet, partial: bool) -> anyhow::E
         anyhow::anyhow!("SSH 拒绝 {} 的密码 · 服务器支持：{names}", host.user)
     }
 }
-async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault) -> Result<()> {
+async fn password_login(
+    client: &mut Session,
+    host: &Host,
+    loading: &Loading,
+) -> Result<Option<Zeroizing<String>>> {
+    let mut verified = None;
+    let mut login_password = || -> Result<String> {
+        let secret = password(host, loading)?;
+        if host.setup_login {
+            verified = Some(Zeroizing::new(secret.clone()));
+        }
+        Ok(secret)
+    };
     use russh::{
         MethodKind,
         client::{AuthResult, KeyboardInteractiveAuthResponse as Challenge},
@@ -835,13 +918,17 @@ async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault)
         remaining_methods, ..
     } = client.authenticate_none(&host.user).await?
     else {
-        return Ok(());
+        ensure!(
+            !host.setup_key && !host.setup_login,
+            "服务器未要求密码验证，已停止自动配置"
+        );
+        return Ok(verified);
     };
     let mut submitted = false;
     if remaining_methods.contains(&MethodKind::Password) {
-        let secret = password(host, vault)?;
+        let secret = login_password()?;
         match client.authenticate_password(&host.user, secret).await? {
-            AuthResult::Success => return Ok(()),
+            AuthResult::Success => return Ok(verified),
             AuthResult::Failure {
                 remaining_methods,
                 partial_success,
@@ -854,7 +941,11 @@ async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault)
             }
         }
     } else if !remaining_methods.contains(&MethodKind::KeyboardInteractive) {
-        if host.auth == "bw" && remaining_methods.contains(&MethodKind::PublicKey) {
+        if !host.setup_key
+            && !host.setup_login
+            && host.auth == "bw"
+            && remaining_methods.contains(&MethodKind::PublicKey)
+        {
             bail!("SSH 要求公钥 · 按 E → F2 改选 [SSH Key]，当前为 [Login]")
         }
         let names = remaining_methods
@@ -870,7 +961,13 @@ async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault)
     let accepted = submitted;
     for _ in 0..8 {
         match response {
-            Challenge::Success => return Ok(()),
+            Challenge::Success => {
+                ensure!(
+                    (!host.setup_key && !host.setup_login) || submitted,
+                    "未完成密码验证，已停止自动配置"
+                );
+                return Ok(verified);
+            }
             Challenge::Failure {
                 remaining_methods,
                 partial_success,
@@ -890,7 +987,7 @@ async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault)
                         if submitted {
                             return Err(rejected(host, &remaining_methods, accepted));
                         }
-                        answers.push(password(host, vault)?);
+                        answers.push(login_password()?);
                         submitted = true;
                     } else {
                         let text = clean(&prompt.prompt);
@@ -898,7 +995,7 @@ async fn password_login(client: &mut Session, host: &Host, vault: &vault::Vault)
                             !prompt.echo && !text.is_empty(),
                             "SSH 请求不支持的交互验证，未自动填入密码"
                         );
-                        let answer = rpassword::prompt_password(format!(
+                        let answer = loading.prompt(&format!(
                             "SSH 服务器验证（非 Bitwarden 主密码）· {}  ",
                             text.chars().take(100).collect::<String>()
                         ))?;
@@ -945,22 +1042,49 @@ fn rejected_item_is_invalidated() {
     assert!(cached_bw_password("fixture").is_none());
     assert!(NEED_SYNC.swap(false, std::sync::atomic::Ordering::Relaxed));
 }
-pub async fn login(host: &Host, vault: &vault::Vault) -> Result<(Session, String)> {
+async fn login(
+    host: &Host,
+    vault: &vault::Vault,
+    loading: &Loading,
+) -> Result<(Session, String, Option<Zeroizing<String>>)> {
     host.validate()?;
     ensure!(
         matches!(host.protocol.as_str(), "SSH" | "SFTP"),
         "仅支持 SSH 运维"
     );
     let port = host.port.parse()?;
-    let socket = dial(host, port, vault).await?;
+    let socket = loading
+        .during("连接服务器", dial(host, port, vault))
+        .await?;
     let peer = if host.proxy.is_empty() {
         socket.peer_addr()?.ip().to_string()
     } else {
         format!("{} · {}", host.host, host.proxy)
     };
-    let verify = Verify::load(&host.host, port)?;
-    let mut client = client::connect_stream(Arc::new(verify.config()), socket, verify).await?;
-    let authenticated = if host.bw_key() {
+    let mut verify = Verify::load(&host.host, port)?;
+    verify.3 = Arc::downgrade(&loading.screen);
+    let mut client = loading
+        .during("协商 SSH · 核对主机指纹", async {
+            client::connect_stream(Arc::new(verify.config()), socket, verify).await
+        })
+        .await?;
+    loading.stage("验证身份")?;
+    let mut verified = None;
+    let authenticated = if host.setup_key
+        || host.auth == "password"
+        || (host.auth == "bw" && !host.bw_key())
+    {
+        verified = password_login(&mut client, host, loading).await?;
+        true
+    } else if host.auth == "agent" && !host.managed_key.is_empty() {
+        loading
+            .during(
+                "使用已绑定的密钥登录",
+                enrollment::authenticate(&mut client, host),
+            )
+            .await?;
+        true
+    } else if host.bw_key() {
         let mut signer = agent()
             .await
             .context("请启用 Bitwarden 桌面端的 SSH Agent 并解锁保险库")?;
@@ -971,10 +1095,14 @@ pub async fn login(host: &Host, vault: &vault::Vault) -> Result<(Session, String
             .find(|key| key.fingerprint(HashAlg::Sha256).to_string() == host.bitwarden_fingerprint)
             .context("Agent 未提供所选密钥 · 请解锁 Bitwarden 桌面端并检查 SSH Agent")?;
         let algorithm = client.best_supported_rsa_hash().await?.flatten();
-        let result = client
-            .authenticate_publickey_with(&host.user, key, algorithm, &mut signer)
-            .await
-            .context("所选密钥签名失败，请检查 Bitwarden 桌面端授权")?;
+        let result = loading
+            .during("等待 Bitwarden SSH Agent 授权", async {
+                client
+                    .authenticate_publickey_with(&host.user, key, algorithm, &mut signer)
+                    .await
+                    .context("所选密钥签名失败，请检查 Bitwarden 桌面端授权")
+            })
+            .await?;
         if let client::AuthResult::Failure {
             partial_success, ..
         } = result
@@ -985,9 +1113,6 @@ pub async fn login(host: &Host, vault: &vault::Vault) -> Result<(Session, String
                 host.user
             )
         }
-        true
-    } else if matches!(host.auth.as_str(), "bw" | "password") {
-        password_login(&mut client, host, vault).await?;
         true
     } else if client.authenticate_none(&host.user).await?.success() {
         true
@@ -1016,10 +1141,9 @@ pub async fn login(host: &Host, vault: &vault::Vault) -> Result<(Session, String
             }
             "key" => {
                 let key = match keys::load_secret_key(&host.key, None) {
-                    Err(keys::Error::KeyIsEncrypted) => keys::load_secret_key(
-                        &host.key,
-                        Some(&rpassword::prompt_password("私钥口令  ")?),
-                    )?,
+                    Err(keys::Error::KeyIsEncrypted) => {
+                        keys::load_secret_key(&host.key, Some(&loading.prompt("私钥口令")?))?
+                    }
                     result => result?,
                 };
                 let algorithm = client.best_supported_rsa_hash().await?.flatten();
@@ -1035,7 +1159,7 @@ pub async fn login(host: &Host, vault: &vault::Vault) -> Result<(Session, String
         }
     };
     ensure!(authenticated, "登录失败，请检查认证方式");
-    Ok((client, peer))
+    Ok((client, peer, verified))
 }
 
 pub async fn exec(client: &Session, command: &str) -> Result<String> {

@@ -1,6 +1,7 @@
 mod bitwarden;
 mod editor;
 mod files;
+mod loading;
 mod manager;
 mod metrics;
 mod network;
@@ -32,6 +33,12 @@ struct Host {
     user: String,
     auth: String,
     key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    setup_key: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    setup_login: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    managed_key: String,
     item: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     bitwarden_fingerprint: String,
@@ -165,6 +172,29 @@ impl Host {
                 || self.protocol != "FTP" && matches!(self.auth.as_str(), "key" | "agent"),
             "认证方式不可用"
         );
+        if self.setup_login {
+            ensure!(
+                self.auth == "bw" && !self.setup_key && !self.bw_key(),
+                "新建账号密码仅适用于 Bitwarden 登录条目"
+            );
+            if self.item.is_empty() {
+                return Ok(());
+            }
+        }
+        if self.setup_key {
+            ensure!(
+                self.protocol != "FTP" && matches!(self.auth.as_str(), "agent" | "bw"),
+                "该连接不支持自动配置密钥"
+            );
+            if self.auth == "bw" && self.item.is_empty() {
+                ensure!(self.bitwarden_fingerprint.is_empty(), "缺少密钥条目");
+                return Ok(());
+            }
+            ensure!(
+                self.auth != "bw" || self.bw_key(),
+                "自动配置仅支持 SSH 密钥条目"
+            );
+        }
         if self.auth == "key" {
             ensure!(Path::new(&self.key).is_absolute(), "请填写私钥绝对路径")
         }

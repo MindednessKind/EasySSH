@@ -9,10 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub async fn run(host: &Host, vault: &vault::Vault) -> Result<()> {
-    let (session, _peer) = network::login(host, vault).await?;
-    view(&mut Screen::open()?, Some(&session), host, vec![]).await
-}
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
