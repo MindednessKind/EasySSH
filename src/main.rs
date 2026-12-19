@@ -10,6 +10,7 @@ const PROFILE_GUID: &str = if LOCAL_ONLY {
     "{4093330b-71f2-4d63-920a-941f781d384d}"
 };
 mod bitwarden;
+mod cli;
 mod editor;
 mod files;
 mod loading;
@@ -326,9 +327,16 @@ impl Drop for ConsoleEncoding {
     }
 }
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
     let _cache = network::CacheGuard;
     let _encoding = ConsoleEncoding::utf8();
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("cli")) {
+        let args = env::args_os()
+            .skip(2)
+            .map(|arg| arg.into_string().unwrap_or_default())
+            .collect::<Vec<_>>();
+        return Ok(cli::run(&args).await.into());
+    }
     let fragment = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
         .join(r"Microsoft\Windows Terminal\Fragments")
         .join(APP_NAME)
@@ -374,7 +382,7 @@ async fn main() -> Result<()> {
                     root().display(),
                     fragment.exists()
                 );
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
             println!(
                 "配置 {}\nWT 注册 {}\nSSH Agent {}",
@@ -401,10 +409,10 @@ async fn main() -> Result<()> {
             manager::run(vault, None).await?
         }
         _ => bail!(
-            "easyssh [install | uninstall | doctor | version | export | import | action-upload <path>]"
+            "easyssh [install | uninstall | doctor | version | cli help | export | import | action-upload <path>]"
         ),
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 fn exchange(vault: &mut vault::Vault, import: bool) -> Result<()> {
     let legacy = vault.legacy_path();

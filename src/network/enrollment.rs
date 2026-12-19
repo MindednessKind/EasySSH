@@ -182,7 +182,7 @@ pub(super) fn finish_login(
         loading.stage("正在加密保存本地凭据")?;
         return vault.save_login(hosts, index, verified.context("没有已验证的密码")?);
     }
-    let mut screen = loading.screen.lock().unwrap();
+    let mut screen = loading.lock_screen()?;
     let mut wait = bitwarden::Wait(Some(&mut screen));
     let host = &mut hosts[index];
     ensure!(
@@ -264,7 +264,7 @@ fn login_payload_is_separate_from_host_metadata() -> Result<()> {
 
 fn create_item(host: &mut Host, key: &keys::PrivateKey, loading: &Loading) -> Result<()> {
     let name = format!("EasySSH · {} · {}@{}", host.name, host.user, host.address());
-    let mut screen = loading.screen.lock().unwrap();
+    let mut screen = loading.lock_screen()?;
     let item: BwItem = bw_command(
         &["create", "item"],
         bitwarden::load(&root())?,
@@ -285,7 +285,7 @@ fn create_item(host: &mut Host, key: &keys::PrivateKey, loading: &Loading) -> Re
 }
 
 fn sync_item(host: &Host, loading: &Loading) -> Result<PublicKey> {
-    let mut screen = loading.screen.lock().unwrap();
+    let mut screen = loading.lock_screen()?;
     let item: BwItem = bw(
         &["get", "item", &host.item],
         bitwarden::load(&root())?,

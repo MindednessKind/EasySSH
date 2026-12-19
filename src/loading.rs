@@ -5,7 +5,7 @@ use std::{
 };
 
 pub struct Loading {
-    pub screen: Arc<Mutex<Screen>>,
+    pub screen: Option<Arc<Mutex<Screen>>>,
     name: String,
     target: String,
     start: Instant,
@@ -14,22 +14,44 @@ pub struct Loading {
 impl Loading {
     pub fn new(screen: Screen, host: &Host) -> Self {
         Self {
-            screen: Arc::new(Mutex::new(screen)),
+            screen: Some(Arc::new(Mutex::new(screen))),
             name: clean(&host.name),
             target: clean(&host.target()),
             start: Instant::now(),
         }
     }
 
+    pub fn unattended() -> Self {
+        Self {
+            screen: None,
+            name: String::new(),
+            target: String::new(),
+            start: Instant::now(),
+        }
+    }
+    pub fn lock_screen(&self) -> Result<std::sync::MutexGuard<'_, Screen>> {
+        Ok(self
+            .screen
+            .as_ref()
+            .context("需要交互验证")?
+            .lock()
+            .unwrap())
+    }
     pub fn finish(self) -> Result<Screen> {
-        Arc::try_unwrap(self.screen)
+        Arc::try_unwrap(self.screen.context("需要交互窗口")?)
             .map_err(|_| anyhow::anyhow!("连接窗口仍在使用"))?
             .into_inner()
             .map_err(|_| anyhow::anyhow!("连接窗口不可用"))
     }
     pub fn stage(&self, stage: &str) -> Result<()> {
         let elapsed = self.start.elapsed();
-        let Ok(mut screen) = self.screen.try_lock() else {
+        let Some(screen) = &self.screen else {
+            if env::var("EASYSSH_CLI_PROGRESS").as_deref() == Ok("1") {
+                eprintln!("{}", serde_json::json!({"stage":stage}));
+            }
+            return Ok(());
+        };
+        let Ok(mut screen) = screen.try_lock() else {
             return Ok(());
         };
         screen.draw(|frame| {
@@ -66,6 +88,9 @@ impl Loading {
 
     pub async fn during<T>(&self, label: &str, task: impl Future<Output = Result<T>>) -> Result<T> {
         self.stage(label)?;
+        if self.screen.is_none() {
+            return task.await;
+        }
         tokio::pin!(task);
         loop {
             tokio::select! {
@@ -76,11 +101,11 @@ impl Loading {
     }
 
     pub fn prompt(&self, label: &str) -> Result<String> {
-        prompt(&mut self.screen.lock().unwrap(), &self.target, label, true)
+        prompt(&mut *self.lock_screen()?, &self.target, label, true)
     }
 
     pub fn confirm(&self, label: &str) -> Result<()> {
-        confirm(&mut self.screen.lock().unwrap(), &self.target, label)
+        confirm(&mut *self.lock_screen()?, &self.target, label)
     }
 }
 

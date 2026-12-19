@@ -173,7 +173,7 @@ fn bw_command<T: serde::de::DeserializeOwned>(
                     } else if let Some(screen) = wait.0.as_deref_mut() {
                         bw_input(screen, true, "请输入 Bitwarden 主密码以解锁保险库")?.0
                     } else {
-                        zeroize::Zeroizing::new(rpassword::prompt_password("Bitwarden 主密码  ")?)
+                        bail!("需要在 EasySSH 中解锁 Bitwarden")
                     };
                 let token = unlock_bw(&exe, &master, profile.as_deref(), wait)?;
                 master.zeroize();
@@ -481,6 +481,7 @@ fn password(host: &Host, loading: &Loading, vault: &vault::Vault) -> Result<Stri
         return vault.local_login(&host.item);
     }
     if !LOCAL_ONLY && host.auth == "bw" && !host.setup_key && !host.setup_login {
+        loading.stage("读取 Bitwarden 登录条目")?;
         let stored = bitwarden::load(&root())?;
         let cache_key = format!(
             "{}\n{}",
@@ -493,11 +494,12 @@ fn password(host: &Host, loading: &Loading, vault: &vault::Vault) -> Result<Stri
         if let Some(secret) = cached_bw_password(&cache_key) {
             return Ok(secret);
         }
+        let mut screen = loading.screen.as_ref().map(|s| s.lock().unwrap());
         let value: serde_json::Value = bw(
             &["get", "item", &host.item],
             stored,
             false,
-            &mut bitwarden::Wait(Some(&mut loading.screen.lock().unwrap())),
+            &mut bitwarden::Wait(screen.as_deref_mut()),
         )
         .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
         ensure!(
@@ -921,7 +923,7 @@ async fn password_login(
     let mut verified = None;
     let mut login_password = || -> Result<String> {
         let secret = password(host, loading, vault)?;
-        if host.setup_login {
+        if host.setup_login || loading.screen.is_none() {
             verified = Some(Zeroizing::new(secret.clone()));
         }
         Ok(secret)
@@ -1059,7 +1061,7 @@ fn rejected_item_is_invalidated() {
     assert!(cached_bw_password("fixture").is_none());
     assert!(NEED_SYNC.swap(false, std::sync::atomic::Ordering::Relaxed));
 }
-async fn login(
+pub(crate) async fn login(
     host: &Host,
     vault: &vault::Vault,
     loading: &Loading,
@@ -1079,7 +1081,11 @@ async fn login(
         format!("{} · {}", host.host, host.proxy)
     };
     let mut verify = Verify::load(&host.host, port)?;
-    verify.3 = Arc::downgrade(&loading.screen);
+    if let Some(screen) = &loading.screen {
+        verify.3 = Arc::downgrade(screen);
+    } else {
+        ensure!(!verify.2.is_empty(), "需要先在 EasySSH 中核实指纹");
+    }
     let mut client = loading
         .during("协商 SSH · 核对主机指纹", async {
             client::connect_stream(Arc::new(verify.config()), socket, verify).await
@@ -1103,6 +1109,7 @@ async fn login(
             .await?;
         true
     } else if !LOCAL_ONLY && host.bw_key() {
+        loading.stage("查询 Bitwarden SSH Agent")?;
         let mut signer = agent()
             .await
             .context("请启用 Bitwarden 桌面端的 SSH Agent 并解锁保险库")?;
@@ -1112,6 +1119,7 @@ async fn login(
             .into_iter()
             .find(|key| key.fingerprint(HashAlg::Sha256).to_string() == host.bitwarden_fingerprint)
             .context("Agent 未提供所选密钥 · 请解锁 Bitwarden 桌面端并检查 SSH Agent")?;
+        loading.stage("协商签名算法")?;
         let algorithm = client.best_supported_rsa_hash().await?.flatten();
         let result = loading
             .during("等待 Bitwarden SSH Agent 授权", async {
@@ -1137,6 +1145,7 @@ async fn login(
     } else {
         match host.auth.as_str() {
             "agent" => {
+                loading.stage("查询 SSH Agent")?;
                 let mut signer = agent().await.context("SSH Agent 不可用")?;
                 let mut accepted = false;
                 let algorithm = client.best_supported_rsa_hash().await?.flatten();
@@ -1184,14 +1193,27 @@ pub async fn exec(client: &Session, command: &str) -> Result<String> {
     exec_input(client, command, &[]).await
 }
 pub async fn exec_input(client: &Session, command: &str, input: &[u8]) -> Result<String> {
+    let (status, text) = command_output(client, command, input).await?;
+    ensure!(
+        status == 0,
+        "远端状态 Some({status}) · {}",
+        clean(&text).chars().take(300).collect::<String>()
+    );
+    Ok(text)
+}
+pub async fn command_output(
+    client: &Session,
+    command: &str,
+    input: &[u8],
+) -> Result<(u32, String)> {
     use russh::ChannelMsg;
     timeout(Duration::from_secs(15), async {
         let mut channel = client.channel_open_session().await?;
         channel.exec(true, command).await?;
         if !input.is_empty() {
             channel.data(input).await?;
-            channel.eof().await?;
         }
+        channel.eof().await?;
         let mut output = Vec::new();
         let mut status = None;
         while let Some(message) = channel.wait().await {
@@ -1207,12 +1229,7 @@ pub async fn exec_input(client: &Session, command: &str, input: &[u8]) -> Result
             }
         }
         let text = String::from_utf8_lossy(&output).into_owned();
-        ensure!(
-            status == Some(0),
-            "远端状态 {status:?} · {}",
-            clean(&text).chars().take(300).collect::<String>()
-        );
-        Ok(text)
+        Ok((status.context("缺少退出状态")?, text))
     })
     .await
     .context("命令超时，请检查远端状态")?

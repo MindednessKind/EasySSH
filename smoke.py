@@ -44,7 +44,9 @@ async def shell(process):
     if process.command:
         command = process.command
         commands.append(command)
-        if 'ps -eo' in command:
+        if command == 'cli-fixture':
+            process.stdout.write(process.get_extra_info('username') + (' fixture-only' if process.get_extra_info('username') == 'direct' else ' key'))
+        elif 'ps -eo' in command:
             process.stdout.write('PID USER CPU MEM COMMAND\n456 demo 10 25 sample-worker\n')
         elif '/proc/456/stat' in command:
             process.stdout.write('1234\n')
@@ -77,6 +79,44 @@ async def telnet(reader, writer):
     writer.write(b'TELREADY')
     await reader.readline()
     writer.close()
+
+async def cli_smoke(executable, env, config, local, expected='*** ***'):
+    async def invoke(*args, code=0):
+        result = await asyncio.to_thread(subprocess.run, [executable, 'cli', *args],
+                                         env=env, capture_output=True, timeout=20)
+        for value in [b'\"direct\"', b'fixture-only', b'127.0.0.1']:
+            assert value not in result.stdout + result.stderr
+        assert result.returncode == code, (args[0], result.returncode, result.stderr)
+        return json.loads(result.stdout or result.stderr)
+
+    [entry] = await invoke('list')
+    assert entry['configured']
+    target = entry['id']
+    known = config/'known_hosts'
+    saved = known.read_bytes()
+    known.unlink()
+    assert (await invoke('check', target, code=1))['error'] == 'connection_failed'
+    assert not known.exists()
+    known.write_bytes(saved.split()[0] + b' ' + asyncssh.generate_private_key('ssh-ed25519').export_public_key())
+    assert (await invoke('check', target, code=1))['error'] == 'connection_failed'
+    known.write_bytes(saved)
+    assert (await invoke('check', target))['ok']
+    assert (await invoke('exec', target, 'cli-fixture'))['output'] == expected
+    assert (await invoke('exec', target, 'caddy validate', code=1))['status'] == 1
+    src, dst = local/'test src', local/'test dst'
+    src.write_bytes(bytes(range(256))*1024)
+    await invoke('mkdir', target, '/cli')
+    await invoke('put', target, src, '/cli/a b')
+    await invoke('put', target, src, '/cli/a b', code=1)
+    assert (await invoke('ls', target, '/cli'))[0]['name'] == 'a b'
+    await invoke('mv', target, '/cli/a b', '/cli/c')
+    await invoke('get', target, '/cli/c', dst)
+    assert src.read_bytes() == dst.read_bytes()
+    await invoke('get', target, '/cli/c', dst, code=1)
+    await invoke('rm', target, '/cli/c', code=2)
+    await invoke('rm', target, '/cli/c', '--yes')
+    await invoke('rmdir', target, '/cli', '--yes')
+    print('CLI PASS')
 
 async def run(root):
     local, remote = (root / name for name in ['local', 'remote'])
@@ -186,6 +226,8 @@ async def run(root):
                 await send(leave,'连接中心')
                 await send('q')
                 assert not proc.isalive()
+                if not ftp_case:
+                    await cli_smoke(executable, child_env, config, local)
                 assert secret.encode() not in (config/'vault.local.enc').read_bytes()
                 proc=winpty.PtyProcess.spawn(executable,cwd=str(local),env=child_env,dimensions=(26,110))
                 output=[]
@@ -242,6 +284,7 @@ async def run(root):
                 await send('\x1b','连接中心')
                 await send('q')
                 assert not proc.isalive()
+                await cli_smoke(executable, child_env, config, local)
                 print(protocol,'PASS')
                 continue
             if protocol=='bw-enroll':
@@ -285,6 +328,8 @@ async def run(root):
                 threading.Thread(target=collect,args=(proc,output),daemon=True).start()
                 await send('','连接中心',.8)
                 await send('\r','READY',1.2)
+                assert auth_file.read_bytes()==saved and attempts.count('enroll')==1
+                await cli_smoke(executable, child_env, config, local, '*** key')
                 assert auth_file.read_bytes()==saved and attempts.count('enroll')==1
                 await send('exit\r','连接中心')
                 await send('q')

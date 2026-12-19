@@ -1,5 +1,31 @@
 # EasySSH 2.5.2 · Rust · Windows x64
 
+## CLI 和 Codex Skill
+
+在项目目录运行 `cargo build --locked --release` 构建标准版。首次使用请先打开同一版本的 EasySSH，保存连接、核实主机指纹，并完成一次登录。请给连接起不含敏感信息的名称。项目技能位于 [easyssh](.agents/skills/easyssh/SKILL.md)，重新打开项目后可用 `$easyssh 列出测试机 /srv 下的文件` 等指令。
+
+~~~powershell
+$exe = (Resolve-Path .\target\release\easyssh.exe).Path
+& $exe cli list
+$target = '替换为上一步返回的连接 ID'
+& $exe cli check $target
+& $exe cli exec $target 'df -h'
+& $exe cli ls $target /srv
+& $exe cli put $target '.\build.zip' /srv/build.zip
+& $exe cli get $target /srv/report.csv '.\report.csv'
+~~~
+
+- `cli help` 列出完整语法。标准版使用原有 Bitwarden、SSH Agent、已绑定的密钥或无需口令的私钥。本地版使用下节构建的 EasySSH-Local.exe，支持已保存的本地密码或密钥。CLI 不接受登录账号、密码或私钥参数。需要临时密码、首次配置、未知或变更的指纹、额外交互验证时停止。Bitwarden 登录条目须能通过现有会话或本机已保存的解锁配置读取。
+- `list` 只列 SSH/SFTP 条目。ID 根据连接名称、协议、地址、端口和用户生成，修改后需重新查询。configured 仅表示配置符合非交互使用条件，使用 check 验证实际登录。连接失败时回到界面检查指纹、认证和网络。cli 不迁移旧数据或同步 OpenSSH 配置。
+- 排查连接超时时可在 PowerShell 设置 `$env:EASYSSH_CLI_PROGRESS = '1'`，再次运行命令时 stderr 会输出各登录阶段的 JSON，不包含目标或凭据。若停在 SSH 协商阶段，尚未进入身份验证。用 `Remove-Item Env:EASYSSH_CLI_PROGRESS` 关闭。
+- 成功返回 JSON，退出码为 0。参数错误为 2，操作失败为 1。exec 仅用于 SSH，返回远端 status 和合并的标准输出、错误输出 output，远端非零状态也会使 CLI 返回 1。命令限 15 秒和 2 MiB 输出，超时后请先检查远端是否仍在执行。
+- 文件操作通过 SFTP 完成。get 和 put 只传单文件，拒绝覆盖，传输中断可能留下不完整文件。mv 采用服务器的重命名语义。rm 和 rmdir 必须附带 --yes，后者只删除空目录。
+- 同一 Windows 用户下能运行 CLI 的程序可使用已授权连接。ID 不是访问令牌。命令和路径可能进入系统历史，请勿传入秘密。CLI 对命令输出和目录项中与已知账号、此次提交的密码完全匹配的文本做替换。无法过滤变形、编码或其他敏感数据，传输的文件保持原样。不要执行会输出敏感信息的命令。
+
+### 在 Magpie 中使用
+
+将已构建的标准版和可选的本地版分别复制到 `%LOCALAPPDATA%\Programs\EasySSH-CLI\easyssh.exe` 和 `%LOCALAPPDATA%\Programs\EasySSH-CLI\EasySSH-Local.exe`。将 `.agents/skills/easyssh` 文件夹导入 Magpie 的技能库，即可从其他工作目录调用。升级时同步更新 CLI 和技能副本。技能不包含连接或凭据。
+
 ## EasySSH Local 本地版
 
 本地版使用独立的 Windows Terminal 配置和 `%LOCALAPPDATA%\EasySSH Local` 数据目录，不调用 Bitwarden 或 SSH Agent，也不会自动迁移标准版的连接。以下安装向导说明适用于标准版。
