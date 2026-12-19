@@ -2,11 +2,7 @@ use super::*;
 use russh_sftp::{client::SftpSession, protocol::OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{
-    fs::File,
-    io::AsyncWriteExt,
-    time::{Duration, timeout},
-};
+use tokio::{fs::File, io::AsyncWriteExt, time::timeout_at};
 
 const HELP: &str = "easyssh cli list
 easyssh cli check ID
@@ -114,13 +110,15 @@ async fn execute(args: &[String]) -> std::result::Result<Value, &'static str> {
     if op == "exec" && host.protocol != "SSH" {
         return Err("sftp_only");
     }
-    let (client, _, login) = timeout(
-        Duration::from_secs(90),
-        network::login(host, &vault, &loading::Loading::unattended()),
-    )
-    .await
-    .map_err(|_| "connection_timeout")?
-    .map_err(|_| "connection_failed")?;
+    let loading = loading::Loading::unattended();
+    let deadline = loading.deadline().expect("CLI deadline");
+    let result = timeout_at(deadline.into(), network::login(host, &vault, &loading)).await;
+    if std::time::Instant::now() >= deadline {
+        return Err("connection_timeout");
+    }
+    let (client, _, login) = result
+        .map_err(|_| "connection_timeout")?
+        .map_err(|_| "connection_failed")?;
     if op == "check" {
         return Ok(json!({"ok":true}));
     }

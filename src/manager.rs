@@ -534,6 +534,35 @@ fn form(screen: &mut Screen, mut host: Host, new: bool, hosts: &[Host]) -> Resul
         }
     }
 }
+const GOLD: Color = Color::Rgb(247, 198, 107);
+
+fn matching_hosts(hosts: &[Host], query: &str, favorites: bool) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let mut list: Vec<_> = hosts
+        .iter()
+        .enumerate()
+        .filter(|(_, host)| !favorites || host.favorite)
+        .filter(|(_, host)| {
+            if terms.is_empty() {
+                return true;
+            }
+            let text = format!("{} {}", host.name, host.target()).to_lowercase();
+            terms.iter().all(|term| text.contains(term))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    list.sort_by_key(|index| !hosts[*index].favorite);
+    list
+}
+
+fn viewport_start(start: usize, pos: usize, count: usize, len: usize) -> usize {
+    start
+        .min(pos)
+        .min(len.saturating_sub(count))
+        .max((pos + 1).saturating_sub(count.max(1)))
+}
+
 pub async fn run(
     mut vault: crate::vault::Vault,
     mut pending_upload: Option<PathBuf>,
@@ -550,6 +579,8 @@ pub async fn run(
     let mut pos = 0usize;
     let mut query = String::new();
     let mut search = false;
+    let mut favorites = false;
+    let mut start = 0;
     let mut click = Click::default();
     let mut modal = "";
     let mut caret = Input::default();
@@ -561,19 +592,7 @@ pub async fn run(
         note = format!("等待上传 {} · 选择连接后 Enter", path.display())
     }
     loop {
-        let needle = query.to_lowercase();
-        let mut list: Vec<_> = hosts
-            .iter()
-            .enumerate()
-            .filter(|(_, host)| {
-                needle.is_empty()
-                    || format!("{} {} {}", host.name, host.protocol, host.target())
-                        .to_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        list.sort_by_key(|index| !hosts[*index].favorite);
+        let list = matching_hosts(&hosts, &query, favorites);
         if let Some(target) = selected.take() {
             pos = list.iter().position(|index| *index == target).unwrap_or(0)
         }
@@ -603,10 +622,11 @@ pub async fn run(
                     hosts.iter().filter(|host| host.favorite).count()
                 ),
             );
-            let [icon, field, hint] = Layout::horizontal([
+            let [icon, field, hint, toggle] = Layout::horizontal([
                 Constraint::Length(9),
                 Constraint::Min(1),
-                Constraint::Length(if area.width >= 65 { 19 } else { 0 }),
+                Constraint::Length(if area.width >= 72 { 20 } else { 0 }),
+                Constraint::Length(if area.width >= 40 { 15 } else { 0 }),
             ])
             .areas(filter);
             frame.render_widget(Block::new().bg(PANEL), filter);
@@ -614,14 +634,14 @@ pub async fn run(
             if search {
                 caret.input_line(frame, field, &query)
             } else if query.is_empty() {
-                frame.render_widget("名称、协议、地址或用户名".fg(DIM), field);
+                frame.render_widget("名称 / 地址 / 用户 / 协议".fg(DIM), field);
             } else {
                 frame.render_widget(query.as_str().fg(ACCENT), field);
             }
             frame.render_widget(
                 if search {
                     "↑ ↓ 选择   ↵ 应用"
-                } else if query.is_empty() {
+                } else if query.is_empty() && !favorites {
                     "Ctrl+F  搜索连接"
                 } else {
                     "Esc  清除筛选"
@@ -629,21 +649,46 @@ pub async fn run(
                 .fg(DIM),
                 hint,
             );
+            let toggle_style = if favorites {
+                HOT
+            } else {
+                Style::new().fg(GOLD).bg(PANEL)
+            };
+            frame.render_widget(
+                if favorites {
+                    " F3 ★ 查看全部 "
+                } else {
+                    " F3 ☆ 只看收藏 "
+                }
+                .set_style(toggle_style),
+                toggle,
+            );
             let [table, side] = Layout::horizontal([
                 Constraint::Min(1),
                 Constraint::Length(if area.width >= 92 { 32 } else { 0 }),
             ])
             .areas(body);
-            let inner = card(frame, table, "我的连接", true);
-            let count = inner.height.saturating_sub(2) as usize;
+            let title = if favorites {
+                "收藏连接"
+            } else {
+                "我的连接"
+            };
+            let title = format!(
+                "{title}  {}/{}",
+                pos + usize::from(current.is_some()),
+                list.len()
+            );
+            let inner = card(frame, table, &title, !search);
+            let count = inner.height.saturating_sub(1) as usize;
             page = count.max(1);
-            let start = (pos + 1).saturating_sub(count);
+            start = viewport_start(start, pos, count, list.len());
             let columns = [
                 Constraint::Percentage(37),
-                Constraint::Length(10),
+                Constraint::Length(if inner.width >= 48 { 9 } else { 7 }),
                 Constraint::Min(1),
             ];
             let [name, proto, address] = Layout::horizontal(columns).areas(row(inner, 0));
+            frame.render_widget(Block::new().bg(PANEL), row(inner, 0));
             frame.render_widget("    名称".fg(DIM), name);
             frame.render_widget("协议".fg(DIM), proto);
             frame.render_widget("目标地址".fg(DIM), address);
@@ -653,8 +698,10 @@ pub async fn run(
                         "F8 导入旧版连接 · N 新建"
                     } else if hosts.is_empty() {
                         "按 N 添加第一个连接"
+                    } else if favorites && query.is_empty() {
+                        "暂无收藏 · F3 查看全部，Space 收藏"
                     } else {
-                        "没有匹配的连接，按 Esc 清空搜索"
+                        "没有匹配的连接 · Esc 清空筛选"
                     })
                     .centered()
                     .fg(ACCENT),
@@ -663,7 +710,7 @@ pub async fn run(
             }
             for (offset, index) in list.iter().skip(start).take(count).enumerate() {
                 let host = &hosts[*index];
-                let line = row(inner, offset as u16 + 2);
+                let line = row(inner, offset as u16 + 1);
                 let active = pos == offset + start;
                 let [name, proto, address] = Layout::horizontal(columns).areas(line);
                 let style = if active { SELECTED } else { Style::default() };
@@ -676,9 +723,9 @@ pub async fn run(
                             "  ".into()
                         },
                         if host.favorite {
-                            "★ ".fg(Color::Rgb(247, 198, 107))
+                            "★ ".fg(GOLD)
                         } else {
-                            "  ".into()
+                            "☆ ".fg(DIM)
                         },
                         clean(&host.name).into(),
                     ]),
@@ -692,7 +739,12 @@ pub async fn run(
                     }),
                     proto,
                 );
-                frame.render_widget(clean(&host.address()).set_style(style), address);
+                let target = if side.width == 0 && !host.user.is_empty() {
+                    format!("{}@{}", host.user, host.address())
+                } else {
+                    host.address()
+                };
+                frame.render_widget(clean(&target).set_style(style), address);
                 rows.push((line, offset + start));
             }
             if side.width > 0 {
@@ -719,8 +771,10 @@ pub async fn run(
                     } else {
                         label(&host.auth).to_owned()
                     };
+                    let step = if inner.height >= 18 { 3 } else { 2 };
                     for (offset, (title, value)) in [
                         ("服务器", host.name.as_str()),
+                        ("目标地址", &host.address()),
                         ("用户名", &host.user),
                         ("认证方式", &auth),
                         ("网络", label(&host.proxy)),
@@ -731,7 +785,7 @@ pub async fn run(
                     {
                         frame.render_widget(
                             format!("  {title}").fg(DIM),
-                            row(inner, 1 + offset as u16 * 3),
+                            row(inner, offset as u16 * step),
                         );
                         frame.render_widget(
                             format!(
@@ -743,7 +797,7 @@ pub async fn run(
                                 }
                             )
                             .bold(),
-                            row(inner, 2 + offset as u16 * 3),
+                            row(inner, 1 + offset as u16 * step),
                         );
                     }
                 }
@@ -751,9 +805,9 @@ pub async fn run(
             frame.render_widget(
                 if note.is_empty() {
                     if search {
-                        "  Ctrl+A 全选   Shift+←/→ 选字   Ctrl+←/→ 按词移动"
+                        "  空格分隔多个关键词   Ctrl+A 全选   ↑ ↓ 选择   Tab 返回列表"
                     } else {
-                        "  双击连接   右键编辑   Space 收藏   F9 同步 SSH config"
+                        "  双击连接   右键编辑   Space 收藏   Ctrl+Alt+C 复制地址"
                     }
                     .to_string()
                     .fg(DIM)
@@ -766,7 +820,12 @@ pub async fn run(
                 frame,
                 footer,
                 if search {
-                    &[("Enter", "应用"), ("Esc", "清空")]
+                    &[
+                        ("Enter", "应用"),
+                        ("Esc", "清空"),
+                        ("F4", "文件"),
+                        ("F6", "运维"),
+                    ]
                 } else {
                     &[
                         ("Enter", "连接"),
@@ -783,17 +842,21 @@ pub async fn run(
                     ]
                 },
             );
+            hits.push((toggle, "F3".into()));
+            if !search && (favorites || !query.is_empty()) {
+                hits.push((hint, "Esc".into()));
+            }
             if !modal.is_empty() {
-                let panel = popup(frame, 56, 8, modal);
+                let panel = popup(frame, 56, if modal == "帮助" { 11 } else { 8 }, modal);
                 let text = if modal == "帮助" {
-                    "  ↑ ↓ 移动   Space 收藏   Ctrl+F 搜索\n  Ctrl+N 新建   Ctrl+E 编辑   Del 删除\n  Enter 连接   F4 文件管理   Q 退出".into()
+                    "  ↑ ↓ 选择   PgUp/PgDn 翻页   Home/End 首尾\n  Ctrl+F 搜索   空格分词   Esc 清空筛选\n  Space 收藏   F3 切换收藏列表\n  Enter 连接   F4 文件   F6 运维\n  N 新建   E 编辑   Del 删除   Ctrl+Alt+C 复制地址\n  F7 导出   F8 导入   F9 同步 SSH config\n  F2 设置   Q 退出".into()
                 } else {
                     format!("  确认删除「{}」？", clean(&hosts[current.unwrap()].name))
                 };
                 frame.render_widget(Paragraph::new(text), panel);
                 hits = buttons(
                     frame,
-                    row(panel, 4),
+                    row(panel, panel.height.saturating_sub(1)),
                     if modal == "帮助" {
                         &[("Esc", "返回")]
                     } else {
@@ -818,6 +881,7 @@ pub async fn run(
                     } else if !modal.is_empty() {
                         continue;
                     } else if mouse.row == 2 {
+                        click = Click::default();
                         if search {
                             caret.click(mouse.column, mouse.row);
                         } else {
@@ -825,15 +889,25 @@ pub async fn run(
                             search = true;
                         }
                         continue;
-                    } else if let Some((_, index)) = rows
+                    } else if let Some((line, index)) = rows
                         .iter()
                         .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
                     {
+                        // A star click can reorder or remove this row before the second press.
+                        let star =
+                            button == Button::Left && (2..4).contains(&(mouse.column - line.x));
+                        if star && click.twice(1, usize::from(mouse.row)) {
+                            continue;
+                        }
                         search = false;
+                        caret = Input::default();
                         pos = *index;
                         if button == Button::Right {
+                            click = Click::default();
                             "e".into()
-                        } else if click.twice(0, pos) {
+                        } else if star {
+                            "Space".into()
+                        } else if button == Button::Left && click.twice(0, list[pos]) {
                             "Enter".into()
                         } else {
                             continue;
@@ -842,14 +916,33 @@ pub async fn run(
                         continue;
                     }
                 }
-                Mouse::ScrollDown => "Down".into(),
-                Mouse::ScrollUp => "Up".into(),
+                Mouse::ScrollDown | Mouse::ScrollUp => {
+                    click = Click::default();
+                    if !modal.is_empty() {
+                        continue;
+                    }
+                    if mouse.kind == Mouse::ScrollDown {
+                        "Down".into()
+                    } else {
+                        "Up".into()
+                    }
+                }
                 _ => continue,
             },
             Event::Paste(_) => String::new(),
             _ => continue,
         };
         note.clear();
+        if modal.is_empty() && action == "F3" {
+            favorites = !favorites;
+            selected = current;
+            click = Click::default();
+            continue;
+        }
+        if search && matches!(action.as_str(), "F4" | "F6") && current.is_some() {
+            search = false;
+            caret = Input::default();
+        }
         if search {
             match action.as_str() {
                 "Enter" | "Tab" => {
@@ -864,6 +957,8 @@ pub async fn run(
                 "Esc" => {
                     selected = current;
                     query.clear();
+                    favorites = false;
+                    caret = Input::default();
                     search = false
                 }
                 _ => {
@@ -879,10 +974,12 @@ pub async fn run(
         if !modal.is_empty() {
             if modal == "删除连接" && action == "y" {
                 let removed = hosts.remove(current.unwrap());
-                if let Some(alias) = sshconfig::source(&removed) {
-                    vault.ignore_alias(alias)
-                }
-                vault.set_hosts(&hosts)?
+                vault.update(|next| {
+                    if let Some(alias) = sshconfig::source(&removed) {
+                        next.ignore_alias(alias)
+                    }
+                    next.stage_hosts(&hosts)
+                })?
             } else if modal == "删除连接" && action.eq_ignore_ascii_case("n") {
                 modal = "";
                 continue;
@@ -913,6 +1010,7 @@ pub async fn run(
                         apply_appearance(vault.appearance());
                         pos = 0;
                         query.clear();
+                        favorites = false;
                         let sync = sshconfig::sync(&mut vault, &mut hosts, false)
                             .unwrap_or_else(|error| format!("SSH config · {error:#}"));
                         format!("导入完成  {sync}")
@@ -936,6 +1034,7 @@ pub async fn run(
             "Esc" => {
                 selected = current;
                 query.clear();
+                favorites = false;
             }
             "Up" | "k" => pos = pos.saturating_sub(1),
             "Down" | "j" => pos += 1,
@@ -957,14 +1056,17 @@ pub async fn run(
                     });
                 if let Some(mut updated) = form(&mut screen, host, index.is_none(), &hosts)? {
                     sshconfig::pin(&mut updated);
-                    vault.stage_proxy(&mut updated);
-                    selected = Some(index.unwrap_or(hosts.len()));
-                    if let Some(index) = index {
-                        hosts[index] = updated
-                    } else {
-                        hosts.push(updated)
-                    }
-                    vault.set_hosts(&hosts)?;
+                    vault.update(|next| {
+                        next.stage_proxy(&mut updated);
+                        selected = Some(index.unwrap_or(hosts.len()));
+                        if let Some(index) = index {
+                            hosts[index] = updated
+                        } else {
+                            hosts.push(updated)
+                        }
+                        next.stage_hosts(&hosts)
+                    })?;
+                    favorites = false;
                     query.clear()
                 }
             }
@@ -973,7 +1075,9 @@ pub async fn run(
                     match action.as_str() {
                         "Space" => {
                             hosts[index].favorite = !hosts[index].favorite;
-                            selected = current;
+                            if !favorites {
+                                selected = current;
+                            }
                             vault.set_hosts(&hosts)?
                         }
                         "d" | "D" | "Delete" => modal = "删除连接",
@@ -1040,4 +1144,41 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_combines_fields_and_favorites() {
+        let mut host = Host {
+            name: "上海 Web".into(),
+            protocol: "SSH".into(),
+            user: "admin".into(),
+            host: "example.org".into(),
+            port: "2222".into(),
+            ..Default::default()
+        };
+        let first = host.clone();
+        host.favorite = true;
+        host.user = "ops".into();
+        let hosts = [first, host];
+        assert_eq!(
+            matching_hosts(&hosts, "  2222 上海   ssh WEB ", false),
+            [1, 0]
+        );
+        assert_eq!(matching_hosts(&hosts, "org ADMIN", false), [0]);
+        assert!(matching_hosts(&hosts, "admin", true).is_empty());
+        assert_eq!(matching_hosts(&hosts, "   ", true), [1]);
+    }
+
+    #[test]
+    fn scrolling_moves_only_at_edges_and_fills_resized_window() {
+        assert_eq!(viewport_start(5, 7, 5, 20), 5);
+        assert_eq!(viewport_start(5, 4, 5, 20), 4);
+        assert_eq!(viewport_start(5, 10, 5, 20), 6);
+        assert_eq!(viewport_start(15, 19, 12, 20), 8);
+        assert_eq!(viewport_start(15, 0, 0, 0), 0);
+    }
 }

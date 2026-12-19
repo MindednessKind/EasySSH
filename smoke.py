@@ -133,7 +133,7 @@ async def run(root):
     threading.Thread(target=ftp.serve_forever, daemon=True).start()
     tel = await asyncio.start_server(telnet, '127.0.0.1', 0)
     failures = []
-    for protocol, port in [('direct',ssh.get_port()),('interactive',ssh.get_port()),('SSH',ssh.get_port()), ('SFTP',ssh.get_port()),
+    for protocol, port in [('manager',ssh.get_port()),('direct',ssh.get_port()),('interactive',ssh.get_port()),('SSH',ssh.get_port()), ('SFTP',ssh.get_port()),
                            ('FTP',ftp.socket.getsockname()[1]), ('Telnet',tel.sockets[0].getsockname()[1]),('enroll',ssh.get_port()),('bw-enroll',ssh.get_port()),('bw-login',ssh.get_port()),('bw-ftp',ftp.socket.getsockname()[1]),
                            ('local-login',ssh.get_port()),('local-ftp',ftp.socket.getsockname()[1])]:
         if (local_build and protocol.startswith('bw-')) or (not local_build and protocol.startswith('local-')):
@@ -148,7 +148,12 @@ async def run(root):
                     Auth='password' if local_build or protocol=='FTP' else 'agent', Local=str(local), Favorite=True)
         if protocol in ('direct','interactive'):
             host.update(Protocol='SSH', User=protocol, Auth='password')
-        if protocol=='SSH':
+        if protocol=='manager':
+            host.update(Protocol='SSH')
+            (config/'connections.json').write_text(json.dumps([
+                dict(host, Name='Web'), dict(host, Name='Build', User='tester', Protocol='SFTP'),
+                dict(host, Name='Stage', Favorite=False)]))
+        elif protocol=='SSH':
             (config.parent/'ssh_config').write_text(f'Host imported-demo\n HostName 127.0.0.1\n User demo\n Port {port}\n')
         elif protocol not in ('enroll','bw-enroll','bw-login','bw-ftp','local-login','local-ftp'):
             (config/'connections.json').write_text(json.dumps([host]))
@@ -180,8 +185,10 @@ async def run(root):
             except EOFError:
                 pass
         threading.Thread(target=collect, args=(proc,output), daemon=True).start()
-        async def send(keys, expected='', delay=.35):
+        async def send(keys, expected='', delay=.35, resize=None):
             output.clear()
+            if resize:
+                proc.setwinsize(*resize)
             if keys:
                 proc.write(keys)
             await asyncio.sleep(delay)
@@ -195,6 +202,29 @@ async def run(root):
             return text
         try:
             initial=await send('', '连接中心', .8)
+            if protocol=='manager':
+                assert 'Build' in initial and 'Stage' in initial
+                await send('d','确认删除')
+                await send('\x1b[<65;10;6M')
+                await send('', '确认删除', resize=(24,100))
+                await send('\x1b')
+                await send('\x1bOR','查看全部')
+                # The second press lands on Build after Web leaves the filtered list.
+                star = '\x1b[<0;4;6M\x1b[<0;4;6m'
+                await send(star*2)
+                narrow = await send('', 'Build', resize=(20,60))
+                assert 'tester@127.0.0.1' in narrow and 'Web' not in narrow
+                compact = await send('', 'Build', resize=(20,46))
+                assert 'SFTP' in compact
+                await send('\x1b')
+                await send('/stage ssh')
+                filtered = await send('', '1/1', resize=(26,110))
+                assert 'Stage' in filtered and 'Build' not in filtered
+                await send('\x1b')
+                await send('q')
+                assert not proc.isalive()
+                print(protocol, 'PASS')
+                continue
             if protocol=='SSH':
                 assert 'imported-demo' in initial
                 await send('\x06', '全选')
@@ -222,7 +252,15 @@ async def run(root):
                 secret='localtest' if ftp_case else 'fixture-only'
                 success='远程' if ftp_case else 'READY'
                 leave='q' if ftp_case else 'exit\r'
+                async def check_local_directory():
+                    marker = local/'cwd-marker.txt'
+                    marker.touch()
+                    await send('\x1bOS','cwd-marker.txt')
+                    await send('q')
+                    marker.unlink()
                 await send(secret+'\r',success,1)
+                if not ftp_case:
+                    await check_local_directory()
                 await send(leave,'连接中心')
                 await send('q')
                 assert not proc.isalive()
@@ -236,6 +274,8 @@ async def run(root):
                 if ftp_case:
                     await send('\r','明文传输')
                 await send('y\r' if ftp_case else '\r',success,1)
+                if not ftp_case:
+                    await check_local_directory()
                 await send(leave,'连接中心')
                 await send('n','本地保险库')
                 await send('\x1bOQ','使用已有本地凭据')

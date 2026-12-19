@@ -183,7 +183,7 @@ pub(super) fn finish_login(
         return vault.save_login(hosts, index, verified.context("没有已验证的密码")?);
     }
     let mut screen = loading.lock_screen()?;
-    let mut wait = bitwarden::Wait(Some(&mut screen));
+    let mut wait = bitwarden::Wait::new(Some(&mut screen));
     let host = &mut hosts[index];
     ensure!(
         host.setup_login && host.auth == "bw" && !host.bw_key(),
@@ -269,7 +269,7 @@ fn create_item(host: &mut Host, key: &keys::PrivateKey, loading: &Loading) -> Re
         &["create", "item"],
         bitwarden::load(&root())?,
         false,
-        &mut bitwarden::Wait(Some(&mut screen)),
+        &mut bitwarden::Wait::new(Some(&mut screen)),
         Some(item_input(&name, key)?),
     )?;
     ensure!(
@@ -290,7 +290,7 @@ fn sync_item(host: &Host, loading: &Loading) -> Result<PublicKey> {
         &["get", "item", &host.item],
         bitwarden::load(&root())?,
         true,
-        &mut bitwarden::Wait(Some(&mut screen)),
+        &mut bitwarden::Wait::new(Some(&mut screen)),
     )?;
     ensure!(
         item.id == host.item && item.kind == 5 && item.identity()?.1 == host.bitwarden_fingerprint,

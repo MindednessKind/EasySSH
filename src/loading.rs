@@ -29,6 +29,11 @@ impl Loading {
             start: Instant::now(),
         }
     }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.screen
+            .is_none()
+            .then(|| self.start + Duration::from_secs(90))
+    }
     pub fn lock_screen(&self) -> Result<std::sync::MutexGuard<'_, Screen>> {
         Ok(self
             .screen

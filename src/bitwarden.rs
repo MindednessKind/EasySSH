@@ -3,11 +3,20 @@ use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-pub struct Wait<'a>(pub Option<&'a mut Screen>);
+pub struct Wait<'a> {
+    pub screen: Option<&'a mut Screen>,
+    pub deadline: Option<Instant>,
+}
 
-impl Wait<'_> {
+impl<'a> Wait<'a> {
+    pub fn new(screen: Option<&'a mut Screen>) -> Self {
+        Self {
+            screen,
+            deadline: None,
+        }
+    }
     pub fn progress(&mut self, stage: &str, elapsed: Duration) -> Result<()> {
-        if let Some(screen) = self.0.as_deref_mut() {
+        if let Some(screen) = self.screen.as_deref_mut() {
             screen.draw(|frame| {
                 let area = popup(frame, 62, 6, "Bitwarden");
                 frame.render_widget(
@@ -39,6 +48,10 @@ impl Wait<'_> {
     ) -> Result<Zeroizing<Vec<u8>>> {
         use std::{io::Read, process::Stdio};
         self.progress(stage, Duration::ZERO)?;
+        let start = Instant::now();
+        let end = start + limit;
+        let deadline = self.deadline.map_or(end, |d| d.min(end));
+        ensure!(Instant::now() < deadline, "Bitwarden {stage}超时");
         let mut child = cmd
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -63,12 +76,13 @@ impl Wait<'_> {
                 pipe.read_to_end(&mut bytes)?;
                 Ok(bytes)
             })?;
-            let start = Instant::now();
+
             let mut shown = 0;
             loop {
-                let elapsed = start.elapsed();
+                let now = Instant::now();
+                let elapsed = now.duration_since(start);
                 ensure!(
-                    elapsed < limit,
+                    now < deadline,
                     "Bitwarden {stage}超时，请检查 CLI 或网络后重试"
                 );
                 if let Some(status) = child.try_wait()? {
@@ -86,8 +100,9 @@ impl Wait<'_> {
                     shown = elapsed.as_secs();
                     self.progress(stage, elapsed)?;
                 }
-                let tick = Duration::from_millis(40).min(limit - elapsed);
-                if self.0.is_none() {
+                let tick = Duration::from_millis(40)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if self.screen.is_none() {
                     std::thread::sleep(tick);
                 } else if event::poll(tick)?
                     && let Event::Key(key) = event::read()?
@@ -110,7 +125,7 @@ impl Wait<'_> {
 fn cli_wait_bounds_and_drains_stdout() -> Result<()> {
     let shell = PathBuf::from(env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut wait = Wait(None);
+    let mut wait = Wait::new(None);
     let output = wait.run(
         std::process::Command::new(&shell).args([
             "-NoProfile",
@@ -122,6 +137,7 @@ fn cli_wait_bounds_and_drains_stdout() -> Result<()> {
     )?;
     assert_eq!(output.len(), 262144);
     let start = Instant::now();
+    wait.deadline = Some(start + Duration::from_millis(250));
     let error = wait
         .run_until(
             std::process::Command::new(shell).args([
@@ -131,12 +147,20 @@ fn cli_wait_bounds_and_drains_stdout() -> Result<()> {
             ]),
             "同步测试",
             "测试失败",
-            Duration::from_millis(250),
+            Duration::from_secs(15),
             None,
         )
         .unwrap_err();
     assert!(error.to_string().contains("超时"));
     assert!(start.elapsed() < Duration::from_secs(5));
+    let expired = wait
+        .run(
+            &mut std::process::Command::new("missing-test-command"),
+            "读取",
+            "失败",
+        )
+        .unwrap_err();
+    assert!(expired.to_string().contains("超时"));
     Ok(())
 }
 
@@ -244,7 +268,7 @@ impl Credentials {
         };
         fs::create_dir_all(&path)?;
         let exe = &self.binary;
-        let mut wait = Wait(Some(screen));
+        let mut wait = Wait::new(Some(screen));
         let state = checked_status(exe, Some(&path), &mut wait)?;
         if state.logged_in() {
             return Ok(());
@@ -326,7 +350,7 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
     let mut note = String::new();
     let default = match binary
         .as_deref()
-        .map(|exe| checked_status(exe, None, &mut Wait(Some(screen))))
+        .map(|exe| checked_status(exe, None, &mut Wait::new(Some(screen))))
     {
         Some(Ok(state)) => state,
         Some(Err(error)) => {
@@ -503,7 +527,7 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
                 };
                 let result = (|| -> Result<()> {
                     credentials.login(screen)?;
-                    credentials.check(exe, &mut Wait(Some(screen)))?;
+                    credentials.check(exe, &mut Wait::new(Some(screen)))?;
                     let session = if credentials.password.is_empty() {
                         None
                     } else {
@@ -511,7 +535,7 @@ pub fn settings(screen: &mut Screen) -> Result<()> {
                             exe,
                             &credentials.password,
                             credentials.profile().as_deref(),
-                            &mut Wait(Some(screen)),
+                            &mut Wait::new(Some(screen)),
                         )?)
                     };
                     credentials.store(&folder)?;

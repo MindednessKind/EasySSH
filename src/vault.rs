@@ -64,6 +64,7 @@ pub(crate) fn windows_key(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u
         Ok(result)
     }
 }
+#[derive(Clone)]
 pub struct Vault {
     revision: Option<Vec<u8>>,
     path: PathBuf,
@@ -104,6 +105,8 @@ fn local_login_survives_restart_until_last_reference_is_deleted() -> Result<()> 
     vault.set_hosts(&[host.clone(), other.clone()])?;
     let mut reopened = Vault::open(&root)?;
     reopened.set_hosts(&[other])?;
+    assert!(vault.set_hosts(&[]).is_err());
+    assert_eq!(vault.local_login(&host.item)?, "fixture-secret");
     assert_eq!(reopened.local_login(&host.item)?, "fixture-secret");
     reopened.set_hosts(&[])?;
     assert!(Vault::open(&root)?.local_login(&host.item).is_err());
@@ -142,7 +145,16 @@ fn migration_restart_and_authenticated_import() -> Result<()> {
     fs::write(root.join("settings.json"), br#"{"Last":"demo"}"#)?;
     let mut vault = Vault::open(&root)?;
     assert!(vault.needs_password());
-    vault.export(password)?;
+    let backup_path = root.join("first.enc");
+    fs::write(&backup_path, b"existing")?;
+    assert!(vault.export(password, &backup_path).is_err());
+    assert_eq!(fs::read(&backup_path)?, b"existing");
+    assert!(vault.needs_password() && Vault::open(&root)?.needs_password());
+    fs::remove_file(&backup_path)?;
+    let mut outdated = Vault::open(&root)?;
+    vault.export(password, &root.join("backup.enc"))?;
+    assert!(outdated.export(password, &backup_path).is_err());
+    assert!(outdated.needs_password() && !backup_path.exists());
     for name in ["connections", "settings"] {
         let backup = root.join(format!("{name}.pre-vault.json"));
         let permissions = backup.metadata()?.permissions();
@@ -165,9 +177,9 @@ fn migration_restart_and_authenticated_import() -> Result<()> {
     assert!(!serde_json::to_string(&host)?.contains("private-fixture"));
     vault.stage_proxy(&mut host);
     vault.set_hosts(&[host.clone()])?;
-    assert!(vault.export("wrong").is_err());
-    let bytes = vault.export(password)?;
-    fs::write(root.join("vault.enc"), &bytes)?;
+    assert!(vault.export("wrong", &root.join("wrong.enc")).is_err());
+    vault.export(password, &root.join("vault.enc"))?;
+    let bytes = fs::read(root.join("vault.enc"))?;
     assert!(!std::str::from_utf8(&bytes)?.contains("fixture"));
     vault.set_appearance(crate::ui::Appearance {
         line: true,
@@ -177,7 +189,11 @@ fn migration_restart_and_authenticated_import() -> Result<()> {
     let mut vault = Vault::open(&root)?;
     assert!(vault.appearance().line && vault.appearance().bounce);
     vault.set_hosts(&[])?;
+    let before = stale.data.clone();
     assert!(stale.set_last("other window").is_err());
+    assert!(stale.set_hosts(&[]).is_err());
+    assert!(stale.data == before);
+    assert_eq!(stale.secret(&host.proxy_secret_ref)?, "private-fixture");
     let old = fs::read(&path)?;
     assert!(vault.import(&bytes, "wrong").is_err());
     let mut damaged: Envelope = serde_json::from_slice(&bytes)?;
@@ -208,6 +224,7 @@ fn migration_restart_and_authenticated_import() -> Result<()> {
     assert_eq!(Vault::open(&root)?.hosts()?.len(), 1);
     assert_eq!(fs::read(&legacy)?, bytes);
     fs::remove_file(legacy)?;
+    fs::remove_file(root.join("backup.enc"))?;
     fs::remove_file(fresh.path.with_extension("lock"))?;
     fs::remove_file(fresh.path)?;
     fs::remove_dir(root)?;
@@ -389,30 +406,36 @@ impl Vault {
             data,
         })
     }
-    fn rekey(&mut self, password: &str) -> Result<()> {
-        let mut salt = vec![0; 16];
-        OsRng.fill_bytes(&mut salt);
-        let key = derive(password, &salt)?;
-        let old_salt = std::mem::replace(&mut self.salt, salt);
-        let old_key = std::mem::replace(&mut self.key, key);
-        if let Err(error) = self.store() {
-            self.key = old_key;
-            self.salt = old_salt;
-            return Err(error);
-        }
-        Ok(())
-    }
     pub fn needs_password(&self) -> bool {
         self.salt.is_empty()
     }
-    pub fn export(&mut self, password: &str) -> Result<Vec<u8>> {
+
+    pub fn export(&mut self, password: &str, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let mut staged = self.clone();
         if self.needs_password() {
             ensure!(password.chars().count() >= 12, "导出密码至少 12 位");
-            self.rekey(password)?;
+            staged.salt.resize(16, 0);
+            OsRng.fill_bytes(&mut staged.salt);
+            staged.key = derive(password, &staged.salt)?;
         }
-        let bytes = self.seal(false)?;
+        let bytes = staged.seal(false)?;
         Self::decode(self.path.clone(), &bytes, Some(password))?;
-        Ok(bytes)
+        let mut file = fs::File::create_new(path)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            if self.needs_password() {
+                staged.store()?;
+                *self = staged;
+            }
+            Ok(())
+        })();
+        drop(file);
+        if result.is_err() {
+            fs::remove_file(path).context("导出失败，未能清理目标文件")?;
+        }
+        result
     }
     fn seal(&self, local: bool) -> Result<Vec<u8>> {
         let mut nonce = [0; 12];
@@ -482,12 +505,22 @@ impl Vault {
     pub fn ignored_aliases(&self) -> Vec<String> {
         serde_json::from_value(self.data["settings"]["IgnoredOpenSSH"].clone()).unwrap_or_default()
     }
+    pub fn update(&mut self, edit: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut staged = self.clone();
+        edit(&mut staged)?;
+        staged.store()?;
+        *self = staged;
+        Ok(())
+    }
     pub fn ignore_alias(&mut self, alias: &str) {
         let mut ignored = self.ignored_aliases();
         ignored.push(alias.into());
         self.data["settings"]["IgnoredOpenSSH"] = serde_json::json!(ignored);
     }
     pub fn set_hosts(&mut self, hosts: &[crate::Host]) -> Result<()> {
+        self.update(|next| next.stage_hosts(hosts))
+    }
+    pub fn stage_hosts(&mut self, hosts: &[crate::Host]) -> Result<()> {
         if let Some(values) = self.data["secrets"].as_object_mut() {
             values.retain(|id, _| hosts.iter().any(|host| host.proxy_secret_ref == *id))
         }
@@ -495,7 +528,7 @@ impl Vault {
             values.retain(|id, _| hosts.iter().any(|h| h.auth == "local" && h.item == *id));
         }
         self.data["hosts"] = serde_json::to_value(hosts)?;
-        self.store()
+        Ok(())
     }
     pub fn local_login(&self, id: &str) -> Result<String> {
         self.data["localLogins"][id]
@@ -518,12 +551,12 @@ impl Vault {
             "本地登录凭据状态无效"
         );
         let id = uuid::Uuid::new_v4().to_string();
-        let previous = self.data.clone();
-        self.data["localLogins"][&id] = Value::String(password.into());
-        hosts[index].item = id;
+        hosts[index].item = id.clone();
         hosts[index].setup_login = false;
-        if let Err(err) = self.set_hosts(hosts) {
-            self.data = previous;
+        if let Err(err) = self.update(|next| {
+            next.data["localLogins"][&id] = Value::String(password.into());
+            next.stage_hosts(hosts)
+        }) {
             hosts[index].item.clear();
             hosts[index].setup_login = true;
             return Err(err);
@@ -534,20 +567,19 @@ impl Vault {
         serde_json::from_value(self.data["settings"]["Appearance"].clone()).unwrap_or_default()
     }
     pub fn set_appearance(&mut self, value: crate::ui::Appearance) -> Result<()> {
-        let old = self.data["settings"].clone();
-        self.data["settings"]["Appearance"] = serde_json::to_value(value)?;
-        if let Err(error) = self.store() {
-            self.data["settings"] = old;
-            return Err(error);
-        }
-        Ok(())
+        self.update(|next| {
+            next.data["settings"]["Appearance"] = serde_json::to_value(value)?;
+            Ok(())
+        })
     }
     pub fn last(&self) -> Option<String> {
         self.data["settings"]["Last"].as_str().map(str::to_owned)
     }
     pub fn set_last(&mut self, last: &str) -> Result<()> {
-        self.data["settings"]["Last"] = Value::String(last.into());
-        self.store()
+        self.update(|next| {
+            next.data["settings"]["Last"] = Value::String(last.into());
+            Ok(())
+        })
     }
     pub fn stage_proxy(&mut self, host: &mut crate::Host) {
         if host.proxy.is_empty() || host.proxy_auth != "password" {

@@ -170,7 +170,7 @@ fn bw_command<T: serde::de::DeserializeOwned>(
                 let mut master =
                     if let Some(secret) = stored.and_then(bitwarden::Credentials::master) {
                         secret
-                    } else if let Some(screen) = wait.0.as_deref_mut() {
+                    } else if let Some(screen) = wait.screen.as_deref_mut() {
                         bw_input(screen, true, "请输入 Bitwarden 主密码以解锁保险库")?.0
                     } else {
                         bail!("需要在 EasySSH 中解锁 Bitwarden")
@@ -422,7 +422,7 @@ pub fn pick(screen: &mut Screen, host: &mut Host) -> Result<()> {
     )?;
     ensure!(!query.starts_with('-'), "搜索词不能以 - 开头");
     let stored = bitwarden::load(&root())?;
-    let mut wait = bitwarden::Wait(Some(screen));
+    let mut wait = bitwarden::Wait::new(Some(screen));
     let result = if query.is_empty() {
         bw(&["list", "items"], stored, sync, &mut wait)
     } else {
@@ -476,42 +476,52 @@ pub fn pick(screen: &mut Screen, host: &mut Host) -> Result<()> {
     );
     Ok(())
 }
-fn password(host: &Host, loading: &Loading, vault: &vault::Vault) -> Result<String> {
+fn bw_password(item: &str, wait: &mut bitwarden::Wait<'_>) -> Result<String> {
+    let stored = bitwarden::load(&root())?;
+    let cache_key = format!(
+        "{}\n{}",
+        stored
+            .as_ref()
+            .map(bitwarden::Credentials::scope)
+            .unwrap_or_default(),
+        item
+    );
+    if let Some(secret) = cached_bw_password(&cache_key) {
+        return Ok(secret);
+    }
+    let value: serde_json::Value = bw(&["get", "item", item], stored, false, wait)
+        .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
+    ensure!(
+        value["id"] == item && value["type"] == 1,
+        "Bitwarden 返回了错误条目或类型，请按 E → F2 重选"
+    );
+    let secret = value["login"]["password"]
+        .as_str()
+        .context("Bitwarden 条目没有密码")?;
+    ensure!(!secret.is_empty(), "Bitwarden 条目密码为空");
+    cache_bw_password(&cache_key, secret.to_owned());
+    Ok(secret.to_owned())
+}
+
+async fn password(host: &Host, loading: &Loading, vault: &vault::Vault) -> Result<String> {
     if LOCAL_ONLY && host.auth == "local" && !host.setup_key && !host.setup_login {
         return vault.local_login(&host.item);
     }
     if !LOCAL_ONLY && host.auth == "bw" && !host.setup_key && !host.setup_login {
         loading.stage("读取 Bitwarden 登录条目")?;
-        let stored = bitwarden::load(&root())?;
-        let cache_key = format!(
-            "{}\n{}",
-            stored
-                .as_ref()
-                .map(bitwarden::Credentials::scope)
-                .unwrap_or_default(),
-            host.item
-        );
-        if let Some(secret) = cached_bw_password(&cache_key) {
-            return Ok(secret);
+        if let Some(deadline) = loading.deadline() {
+            let item = host.item.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut wait = bitwarden::Wait {
+                    screen: None,
+                    deadline: Some(deadline),
+                };
+                bw_password(&item, &mut wait)
+            })
+            .await?;
         }
-        let mut screen = loading.screen.as_ref().map(|s| s.lock().unwrap());
-        let value: serde_json::Value = bw(
-            &["get", "item", &host.item],
-            stored,
-            false,
-            &mut bitwarden::Wait(screen.as_deref_mut()),
-        )
-        .context("Bitwarden 读取失败 · 不会切换到其他认证方式")?;
-        ensure!(
-            value["id"] == host.item && value["type"] == 1,
-            "Bitwarden 返回了错误条目或类型，请按 E → F2 重选"
-        );
-        let secret = value["login"]["password"]
-            .as_str()
-            .context("Bitwarden 条目没有密码")?;
-        ensure!(!secret.is_empty(), "Bitwarden 条目密码为空");
-        cache_bw_password(&cache_key, secret.to_owned());
-        return Ok(secret.to_owned());
+        let mut screen = loading.lock_screen()?;
+        return bw_password(&host.item, &mut bitwarden::Wait::new(Some(&mut screen)));
     }
     let secret = loading.prompt(if LOCAL_ONLY && host.setup_login {
         "首次登录密码 · 服务器验证成功后，仅保存在本机加密保险库。"
@@ -787,6 +797,25 @@ impl client::Handler for Verify {
     }
 }
 pub type Session = client::Handle<Verify>;
+fn resolve_local_directory(host: &mut Host) -> Result<String> {
+    if host.local.is_empty() {
+        host.local = env::current_dir()?.to_string_lossy().into_owned();
+    }
+    Ok(host.local.clone())
+}
+
+#[test]
+fn first_login_and_saved_directory() -> Result<()> {
+    let mut host = Host::default();
+    assert_eq!(
+        resolve_local_directory(&mut host)?,
+        env::current_dir()?.to_string_lossy()
+    );
+    host.local = "custom".into();
+    assert_eq!(resolve_local_directory(&mut host)?, "custom");
+    Ok(())
+}
+
 pub async fn connect_with_upload(
     screen: Screen,
     hosts: &mut [Host],
@@ -803,9 +832,6 @@ pub async fn connect_with_upload(
         host = hosts[index].clone();
     }
     let host = &mut host;
-    if host.local.is_empty() {
-        host.local = env::current_dir()?.to_string_lossy().into_owned()
-    }
     let port: u16 = host.port.parse()?;
     if host.protocol == "Telnet" {
         ensure!(!files_only, "Telnet 不支持文件管理");
@@ -819,11 +845,7 @@ pub async fn connect_with_upload(
     }
     if host.protocol == "FTP" {
         loading.confirm("FTP 明文传输密码和文件，继续？")?;
-        let local = if host.local.is_empty() {
-            env::var("USERPROFILE").unwrap_or_default()
-        } else {
-            host.local.clone()
-        };
+        let local = resolve_local_directory(host)?;
         let socket = loading
             .during("连接服务器", dial(host, port, vault))
             .await?;
@@ -833,7 +855,7 @@ pub async fn connect_with_upload(
         } else {
             String::new()
         };
-        let secret = Zeroizing::new(password(host, &loading, vault)?);
+        let secret = Zeroizing::new(password(host, &loading, vault).await?);
         loading.stage("登录 FTP · 加载目录")?;
         let ftp = files::ftp_login(host, socket, &secret, proxy_password).await?;
         if host.setup_login {
@@ -865,7 +887,7 @@ pub async fn connect_with_upload(
         return Ok(None);
     }
     loading.stage("连接成功 · 加载工作区")?;
-    let local = host.local.clone();
+    let local = resolve_local_directory(host)?;
     if files_only || host.protocol == "SFTP" {
         let remote = files::sftp(host, &peer, &client, upload, loading.finish()?).await?;
         Ok(Some((local, remote)))
@@ -921,8 +943,8 @@ async fn password_login(
     vault: &vault::Vault,
 ) -> Result<Option<Zeroizing<String>>> {
     let mut verified = None;
-    let mut login_password = || -> Result<String> {
-        let secret = password(host, loading, vault)?;
+    let mut login_password = async || -> Result<String> {
+        let secret = password(host, loading, vault).await?;
         if host.setup_login || loading.screen.is_none() {
             verified = Some(Zeroizing::new(secret.clone()));
         }
@@ -944,7 +966,7 @@ async fn password_login(
     };
     let mut submitted = false;
     if remaining_methods.contains(&MethodKind::Password) {
-        let secret = login_password()?;
+        let secret = login_password().await?;
         match client.authenticate_password(&host.user, secret).await? {
             AuthResult::Success => return Ok(verified),
             AuthResult::Failure {
@@ -1005,7 +1027,7 @@ async fn password_login(
                         if submitted {
                             return Err(rejected(host, &remaining_methods, accepted));
                         }
-                        answers.push(login_password()?);
+                        answers.push(login_password().await?);
                         submitted = true;
                     } else {
                         let text = clean(&prompt.prompt);

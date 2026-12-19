@@ -444,10 +444,7 @@ fn exchange(vault: &mut vault::Vault, import: bool) -> Result<()> {
             let again = Zeroizing::new(rpassword::prompt_password("再次输入密码  ")?);
             ensure!(again == password, "两次密码不同");
         }
-        let bytes = vault.export(&password)?;
-        let mut file = fs::File::create_new(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        vault.export(&password, path)?;
     }
     Ok(())
 }
